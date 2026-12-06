@@ -169,3 +169,32 @@ test('only trusted staging and production steps receive site credentials', async
     );
   }
 });
+
+test('third-party actions use one commit pin per action, named by its exact version', async () => {
+  // The repository allows each third-party action by exact SHA, so every
+  // workflow must use the same pin, and a moving major tag such as `# v4`
+  // hides what the pin contains (docs/github-setup-status.md).
+  const pins = new Map();
+  for (const file of await readdir('.github/workflows')) {
+    const source = await readFile(`.github/workflows/${file}`, 'utf8');
+    for (const [, action, ref, comment] of source.matchAll(
+      /uses: ([\w.-]+\/[\w.-]+)@(\S+)(?: # (\S+))?/g,
+    )) {
+      if (/^(actions|github)\//.test(action)) continue;
+      assert.match(ref, /^[0-9a-f]{40}$/, `${file}: ${action}`);
+      assert.match(comment ?? '', /^v\d+\.\d+\.\d+$/, `${file}: ${action}`);
+      pins.set(action, [...(pins.get(action) ?? []), `${ref} ${comment}`]);
+    }
+  }
+  assert.deepEqual(
+    Object.fromEntries(
+      [...pins].map(([action, refs]) => [action, [...new Set(refs)]]),
+    ),
+    {
+      'googleapis/release-please-action': [
+        '45996ed1f6d02564a971a2fa1b5860e934307cf7 v5.0.0',
+      ],
+      'pnpm/action-setup': ['73e46992e05b19abd31f2f3c20e0e7370d762115 v6.1.1'],
+    },
+  );
+});

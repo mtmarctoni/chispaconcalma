@@ -111,8 +111,12 @@ Environment provisioning; the remaining rollout is not activated or verified.
 - Auto-merge disabled. Merge commits and rebase merges disabled. Merged task branches
   are automatically deleted.
 - Actions enabled, default token permissions read-only, Actions PR approval disabled.
-- Actions require full-length SHA pins. GitHub-owned actions are allowed; the only
-  additional allowed action is the pinned `pnpm/action-setup` used by our workflows.
+- Actions require full-length SHA pins. GitHub-owned actions are allowed; the other
+  allowed actions are listed by exact SHA, such as `pnpm/action-setup` used by our
+  workflows. Pin the commit, never an annotated tag object's SHA, and name the exact
+  release in the comment (`# v6.1.1`, not `# v4`). The allow-list entry must name the
+  same commit, so the developer updates that setting together with the upgrade PR;
+  `tests/unit/workflows.test.mjs` checks the workflows use one pin per action.
 - Secret scanning, secret push protection, Dependabot alerts and automated security
   fixes enabled.
 - GitHub Environment `staging` exists. Its custom deployment policy allows ONLY
