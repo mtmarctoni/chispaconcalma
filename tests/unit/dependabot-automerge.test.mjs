@@ -779,9 +779,11 @@ test('the preview comment mentions the developer only for PRs by others or faili
       github: {
         rest: {
           pulls: {
-            get: async ({ pull_number }) => ({
-              data: { number: pull_number, user },
-            }),
+            // The author must come from the PR that gets the comment.
+            get: async ({ pull_number }) => {
+              assert.equal(pull_number, 7);
+              return { data: { number: pull_number, user } };
+            },
           },
           repos: {
             createCommitStatus: async ({ state }) => calls.statuses.push(state),
@@ -802,11 +804,15 @@ test('the preview comment mentions the developer only for PRs by others or faili
   const developer = { login: 'mtmarctoni', type: 'User' };
   const bot = { login: 'dependabot[bot]', type: 'Bot' };
 
-  const [ready] = (await notify(owner)).comments;
+  // Every case sets the commit status, whether or not it also comments.
+  const passing = await notify(owner);
+  assert.deepEqual(passing.statuses, ['success']);
+  const [ready] = passing.comments;
   assert.equal(ready.issue_number, 7);
   assert.match(ready.body, /^@mtmarctoni \*\*Ready for developer review\*\*/);
-  const [failing] = (await notify(owner, 'failure')).comments;
-  assert.match(failing.body, /^@mtmarctoni \*\*Not ready/);
+  const failed = await notify(owner, 'failure');
+  assert.deepEqual(failed.statuses, ['failure']);
+  assert.match(failed.comments[0].body, /^@mtmarctoni \*\*Not ready/);
   // The developer's own PRs and passing bot PRs only get the commit status.
   assert.deepEqual(await notify(developer), {
     comments: [],
@@ -818,7 +824,9 @@ test('the preview comment mentions the developer only for PRs by others or faili
   });
   assert.deepEqual(await notify(bot), { comments: [], statuses: ['success'] });
   // A failed bot preview never reaches report-dependabot, so it is announced here.
-  assert.equal((await notify(bot, 'failure')).comments.length, 1);
+  const failedBot = await notify(bot, 'failure');
+  assert.equal(failedBot.comments.length, 1);
+  assert.deepEqual(failedBot.statuses, ['failure']);
 });
 
 // A fake repository: each PR is an eligible pip bump unless stated otherwise.
