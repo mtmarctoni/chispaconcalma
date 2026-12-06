@@ -18,6 +18,14 @@ updates:
     commit-message:
       prefix: 'chore'
       include: 'scope'
+    # Exact release-candidate pins of deployment tooling are upgraded by the
+    # developer, together, after a local deploy dry run (docs/releases.md).
+    # `< 1.0.0` covers every 1.0.0 prerelease; stable 1.0.0 still gets a PR.
+    ignore:
+      - dependency-name: 'cf'
+        versions: ['< 1.0.0']
+      - dependency-name: '@cloudflare/build-output-utils'
+        versions: ['< 1.0.0']
 
   - package-ecosystem: 'github-actions'
     directory: '/'

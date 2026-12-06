@@ -159,21 +159,52 @@ Major, grouped, prerelease, unsigned and unrecognized bumps stay open for manual
 review. GitHub receives the checked head SHA with the squash merge request and
 enforces the current merge rules, including the up-to-date requirement.
 
+#### Prerelease deployment tooling
+
+`cf` and `@cloudflare/build-output-utils` are pinned to exact `1.0.0`
+release candidates. `cf` uploads previews and deploys staging and production;
+`build-output-utils` writes the Build Output those deploys use. No PR gate runs
+the PR's copy of either: Checks never invokes them, and Preview installs and runs
+the tooling from `main` by design. A broken candidate would first fail in the
+staging deploy after merge, or in production.
+
+Release candidates also break things between themselves. For example, `cf`
+rc.6 rejects a `CLOUDFLARE_ACCOUNT_ID` that differs from the Build Output's
+account, and `build-output-utils` rc.6 stopped applying `.assetsignore` in
+`writeAssets` unless a filter is passed. `cf` also pins its own exact
+`build-output-utils`, so bumping one alone installs two copies.
+
+So `.github/dependabot.yml` ignores versions below `1.0.0` for both packages,
+and the automatic merge gate keeps rejecting any prerelease subject. Dependabot
+opens a PR again when stable `1.0.0` is published; that update is still manual.
+`tests/unit/dependabot-config.test.mjs` requires one such rule for every exact
+prerelease pin in `package.json`, and no rule for anything else.
+
+To upgrade before `1.0.0`, the developer bumps both packages in one branch, with
+`build-output-utils` set to the exact version the new `cf` depends on
+(`pnpm view cf@<version> dependencies`). Read the release notes in between,
+run `pnpm install`, `pnpm validate` and `pnpm staging:dry-run`, and confirm the
+staging deploy after merge. When stable `1.0.0` is adopted, remove both ignore
+rules in the same change.
+
 A Dependabot PR that passes Checks and Preview E2E gets no "Ready for developer
 review" comment while automatic merges are enabled. It is either merged, or the
 `report-dependabot` job posts one comment that says why it stays open: the
 classifier's reason, or GitHub's own refusal of the merge (for example a branch
 that is behind `main`). A refused merge does not fail the run; unexpected merge
-errors still do.
+errors still do. After a rebase, the job comments again only when the reason
+differs from its latest "Needs developer attention" comment on that PR.
 
 Every merge puts the other Dependabot branches behind `main`, and Dependabot only
 rebases on its own when there is a conflict. With `DEPENDABOT_REBASE_ENABLED=true`,
-the rebase queue runs after the Checks of every Dependabot PR, whatever their
-result, and after the Checks of every push to `main`. `next-dependabot` reruns the
-same eligibility gate on every open Dependabot PR and picks the oldest eligible
-one that is behind `main`; `rebase-dependabot` comments `@dependabot rebase` on
-it. The fresh head runs Checks and Preview again and merges, which starts the next
-one.
+the **Dependabot rebase queue** workflow runs in three ways, always from `main`:
+Preview calls it after the Checks of every Dependabot PR, whatever their result,
+and after the Checks of every push to `main`; it runs on its own every hour (at
+minute 23); and the developer can dispatch it from `main`. Its `next-dependabot`
+job reruns the same eligibility gate on every open Dependabot PR and picks the
+oldest eligible one that is behind `main`; `rebase-dependabot` comments
+`@dependabot rebase` on it. The fresh head runs Checks and Preview again and
+merges, which starts the next one.
 
 The queue requests one rebase at a time. It waits while an eligible PR is up to
 date and had commit or status activity in the last 30 minutes, or while a rebase
@@ -183,6 +214,19 @@ only ever asked to rebase while it is behind `main`, so a merge that keeps being
 refused for another reason cannot loop; it gets the `report-dependabot` comment
 instead and stops holding the queue after 30 minutes. A PR that cannot be read
 is skipped. Cancelling a run also stops its queue jobs.
+
+Dependabot occasionally drops a request without any reaction. The hourly run
+retries it: a request stops counting as pending after an hour, so a dropped one
+is asked again within about two hours, even on a day without other activity. Running
+more often would not retry sooner, because the request is still pending. When
+nothing is eligible or a request is pending, the run ends after
+`next-dependabot`, without touching the token. After three requests since the
+PR's last commit without a rebase, the queue stops asking that PR, shows a
+warning in the run and moves on to the next PR; rebase it by hand. All runs share
+the `dependabot-rebase-queue` concurrency group, and the request step checks
+again for a pending request, so two runs that pick the same PR post one comment.
+GitHub disables scheduled workflows of a public repository after 60 days without
+repository activity; re-enable it in the Actions tab if that happens.
 
 Dependabot ignores commands from Apps and `github-actions[bot]`, so the comment is
 posted with the developer's fine-grained personal access token. The workflow uses
@@ -227,9 +271,9 @@ After developer review and merge of the workflow:
    `dependabot-automerge` Environment, then set the repository variable
    `DEPENDABOT_REBASE_ENABLED=true`. Rotate the token before it expires; an
    expired token fails `rebase-dependabot` visibly and merges nothing wrongly.
-   Remove the variable to stop the queue. The queue starts with the next
-   Dependabot PR run or push to `main`; to start it sooner, comment
-   `@dependabot rebase` by hand on one eligible PR that is waiting.
+   Remove the variable to stop the queue, including its hourly run. The queue
+   starts with the next Dependabot PR run, push to `main` or hourly run; to start
+   it sooner, dispatch **Dependabot rebase queue** from `main`.
 
 This job uses GitHub's SHA-conditional merge API after verification. The repository
 auto-merge setting can stay disabled. For an existing PR, a fresh Checks run can

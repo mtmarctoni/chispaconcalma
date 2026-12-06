@@ -1,0 +1,100 @@
+name: Dependabot rebase queue
+
+# Preview calls this after the Checks of every Dependabot PR and every push to
+# main. The hourly schedule retries a request that Dependabot dropped: a request
+# stops counting as pending after an hour, so the next run asks again. Both run
+# from main, which the dependabot-automerge Environment requires.
+on:
+  workflow_call:
+  schedule:
+    - cron: '23 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  next-dependabot:
+    if: >-
+      vars.DEPENDABOT_REBASE_ENABLED == 'true' &&
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: read
+    outputs:
+      pr: ${{ steps.next.outputs.pr }}
+      sha: ${{ steps.next.outputs.sha }}
+      since: ${{ steps.next.outputs.since }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@f40ffcd9367d9f12939873eb1018b921a783ffaa # v4
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version-file: .nvmrc
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Pick the oldest eligible PR that is behind main
+        id: next
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        env:
+          ALLOWED_ACTION_REFS: ${{ vars.DEPENDABOT_AUTOMERGE_ALLOWED_ACTION_REFS }}
+        with:
+          script: |
+            const { nextRebaseCandidate } = require('./scripts/deployment/dependabot-automerge.mjs');
+            const next = await nextRebaseCandidate({
+              github, repo: context.repo, repository: process.env.GITHUB_REPOSITORY,
+              allowedActionRefs: process.env.ALLOWED_ACTION_REFS, warn: core.warning,
+            });
+            if (!next) return core.notice('No rebase needed: nothing eligible is behind main, or one update is already in flight.');
+            core.setOutput('pr', String(next.number));
+            core.setOutput('sha', next.sha);
+            core.setOutput('since', next.since ?? '');
+
+  rebase-dependabot:
+    needs: next-dependabot
+    if: needs.next-dependabot.outputs.pr != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: dependabot-automerge
+    concurrency:
+      group: dependabot-rebase-queue
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      pull-requests: read
+    env:
+      PR_NUMBER: ${{ needs.next-dependabot.outputs.pr }}
+      EXPECTED_SHA: ${{ needs.next-dependabot.outputs.sha }}
+      SINCE: ${{ needs.next-dependabot.outputs.since }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - name: Recheck the PR and skip a request that is already pending
+        id: recheck
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        with:
+          script: |
+            const { hasPendingRebaseRequest } = require('./scripts/deployment/dependabot-automerge.mjs');
+            const number = Number(process.env.PR_NUMBER);
+            const { data: pull } = await github.rest.pulls.get({ ...context.repo, pull_number: number });
+            if (pull.state !== 'open' || pull.user.login !== 'dependabot[bot]' || pull.head.sha !== process.env.EXPECTED_SHA) return;
+            if (await hasPendingRebaseRequest({ github, repo: context.repo, number, since: process.env.SINCE })) return;
+            core.setOutput('request', 'true');
+      # Dependabot only obeys commands from a user with push access, so this one
+      # comment is posted with the developer's repository-scoped token.
+      - name: Ask Dependabot to rebase
+        if: steps.recheck.outputs.request == 'true'
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        with:
+          github-token: ${{ secrets.DEPENDABOT_REBASE_TOKEN }}
+          script: |
+            const { rebaseCommand } = require('./scripts/deployment/dependabot-automerge.mjs');
+            await github.rest.issues.createComment({
+              ...context.repo, issue_number: Number(process.env.PR_NUMBER), body: rebaseCommand,
+            });
