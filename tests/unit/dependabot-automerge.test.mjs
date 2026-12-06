@@ -752,9 +752,13 @@ test('the attention reason is compared with the latest workflow comment', async 
     ]),
     false,
   );
+  // A marker that cannot be decoded counts as a different reason, not a crash.
   assert.equal(
     await isNew([
-      { user: bot, body: '<!-- dependabot-attention: %E0%A4%A -->' },
+      {
+        user: bot,
+        body: '<!-- dependabot-attention: %E0%A4%A -->\n@mtmarctoni **Needs developer attention**',
+      },
     ]),
     true,
   );
