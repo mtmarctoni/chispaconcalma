@@ -366,3 +366,6 @@ jobs:
       pull-requests: read
       statuses: read
     uses: ./.github/workflows/dependabot-rebase-queue.yml
+    # Passed by name only: the value comes from the Environment of the called job.
+    secrets:
+      DEPENDABOT_REBASE_TOKEN: ${{ secrets.DEPENDABOT_REBASE_TOKEN }}

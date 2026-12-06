@@ -6,6 +6,12 @@ name: Dependabot rebase queue
 # from main, which the dependabot-automerge Environment requires.
 on:
   workflow_call:
+    # The token is a secret of the dependabot-automerge Environment only. GitHub
+    # still requires the caller to pass it by name, or it resolves to an empty
+    # string here; the job that sets the Environment receives its value.
+    secrets:
+      DEPENDABOT_REBASE_TOKEN:
+        required: true
   schedule:
     - cron: '23 * * * *'
   workflow_dispatch:
