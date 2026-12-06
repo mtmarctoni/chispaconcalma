@@ -1,0 +1,129 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+#
+# CodeRabbit is an advisory reviewer here. It comments; it never approves,
+# requests changes, commits to a branch or gates a merge. Approval stays with
+# the developer (see AGENTS.md and .github/CODEOWNERS).
+language: en-US
+early_access: false
+tone_instructions: >-
+  Be concise and direct. Never use emojis. Report only actionable problems
+  with a concrete failure scenario. Skip praise, summaries of what the code
+  does, and formatting nitpicks that Prettier already enforces.
+
+reviews:
+  profile: chill
+
+  # Advisory only: no approvals, no "request changes", no commit status.
+  auto_approvals:
+    enabled: false
+  commit_status: false
+  fail_commit_status: false
+
+  # The PR description holds the publication evidence from the template.
+  # CodeRabbit must not rewrite it.
+  high_level_summary: false
+  changed_files_summary: false
+  sequence_diagrams: false
+  estimate_code_review_effort: false
+  assess_linked_issues: false
+  related_issues: false
+  related_prs: false
+  suggested_labels: false
+  suggested_reviewers: false
+  in_progress_fortune: false
+  poem: false
+  collapse_walkthrough: true
+
+  auto_review:
+    enabled: true
+    # Every PR in this repository stays draft until the developer reviews it,
+    # so draft PRs are exactly the ones that need a first pass.
+    drafts: true
+    auto_incremental_review: true
+    # Dependency bumps merge automatically after CI. A review thread on them
+    # would block that merge, because main requires resolved threads.
+    ignore_usernames:
+      - 'dependabot[bot]'
+    ignore_title_keywords:
+      - 'chore(main): release'
+
+  path_filters:
+    - '!pnpm-lock.yaml'
+    - '!CHANGELOG.md'
+    - '!.release-please-manifest.json'
+
+  path_instructions:
+    - path: 'src/**'
+      instructions: >-
+        The site copy is Spanish and the visual design belongs to the owner.
+        Do not suggest translating or rewording copy, or restyling the design.
+        Do report broken markup, accessibility regressions (keyboard access,
+        focus order, labels, contrast, reduced motion), layouts that break on
+        small screens, and any code that collects personal data or claims an
+        integration (analytics, email, booking, payments) that is not connected.
+    - path: '.github/workflows/**'
+      instructions: >-
+        Review as security-sensitive. Check token permissions, secret exposure,
+        untrusted input from fork pull requests and workflow_run events,
+        actions not pinned to a full commit SHA, and any step that could deploy
+        or report success for a commit other than the exact SHA under test.
+    - path: 'scripts/**'
+      instructions: >-
+        These scripts gate deployments and automatic merges. Check for logic
+        that could pass a check, deploy or merge for the wrong commit, and for
+        unvalidated input from pull requests, CI logs or downloaded artifacts.
+    - path: 'tests/**'
+      instructions: >-
+        Report tests that would still pass if the behaviour were wrong. Never
+        suggest weakening, skipping or deleting a test to make it pass.
+
+  # CodeRabbit must not push commits to task branches.
+  finishing_touches:
+    unit_tests:
+      enabled: false
+    simplify:
+      enabled: false
+    autofix:
+      enabled: false
+    fix_ci:
+      enabled: false
+    resolve_merge_conflict:
+      enabled: false
+
+  pre_merge_checks:
+    title:
+      mode: 'off'
+    description:
+      mode: 'off'
+    issue_assessment:
+      mode: 'off'
+
+  tools:
+    # English grammar rules misfire on the Spanish copy.
+    languagetool:
+      enabled: false
+    markdownlint:
+      enabled: false
+
+chat:
+  art: false
+  auto_reply: true
+
+knowledge_base:
+  learnings:
+    scope: local
+  issues:
+    scope: local
+  pull_requests:
+    scope: local
+  code_guidelines:
+    enabled: true
+    # AGENTS.md and CLAUDE.md are read by default.
+    filePatterns:
+      - 'docs/site-contract.md'
+
+issue_enrichment:
+  auto_enrich:
+    enabled: false
+  planning:
+    enabled: false
