@@ -168,20 +168,29 @@ errors still do.
 
 Every merge puts the other Dependabot branches behind `main`, and Dependabot only
 rebases on its own when there is a conflict. With `DEPENDABOT_REBASE_ENABLED=true`,
-each merge or refused merge starts the rebase queue: `next-dependabot` reruns the
+the rebase queue runs after the Checks of every Dependabot PR, whatever their
+result, and after the Checks of every push to `main`. `next-dependabot` reruns the
 same eligibility gate on every open Dependabot PR and picks the oldest eligible
 one that is behind `main`; `rebase-dependabot` comments `@dependabot rebase` on
 it. The fresh head runs Checks and Preview again and merges, which starts the next
-one. The queue requests one rebase at a time: it waits while an eligible PR is up
-to date with checks pending or passed, or while a request from the last hour has
-not yet produced a new head. A PR is only ever asked to rebase while it is behind
-`main`, so a merge that keeps being refused for another reason cannot loop; it
-gets the `report-dependabot` comment instead.
+one.
+
+The queue requests one rebase at a time. It waits while an eligible PR is up to
+date and had commit or status activity in the last 30 minutes, or while a rebase
+request from the last hour has not yet produced a new head. Only requests from
+people with push access count, because Dependabot ignores everyone else. A PR is
+only ever asked to rebase while it is behind `main`, so a merge that keeps being
+refused for another reason cannot loop; it gets the `report-dependabot` comment
+instead and stops holding the queue after 30 minutes. A PR that cannot be read
+is skipped. Cancelling a run also stops its queue jobs.
 
 Dependabot ignores commands from Apps and `github-actions[bot]`, so the comment is
-posted with the developer's fine-grained personal access token. That token can only
-write to pull requests of this repository. It cannot push or merge, and only the
-final step of `rebase-dependabot` receives it.
+posted with the developer's fine-grained personal access token. The workflow uses
+it for that one fixed comment, in the last step of `rebase-dependabot`, a job
+that installs nothing and runs only trusted code from `main`. The token itself
+can do more if it leaks: with Pull requests write it can comment on, edit and
+close any PR of this repository as the developer, including other Dependabot
+commands. It cannot push or merge.
 
 Preview runs trusted workflows from `main`, so it may pass without exercising a
 replacement action pin. The live Actions policy allows GitHub-owned actions and
@@ -218,9 +227,9 @@ After developer review and merge of the workflow:
    `dependabot-automerge` Environment, then set the repository variable
    `DEPENDABOT_REBASE_ENABLED=true`. Rotate the token before it expires; an
    expired token fails `rebase-dependabot` visibly and merges nothing wrongly.
-   Remove the variable to stop the queue. The queue only starts from an eligible
-   PR's own merge attempt, so comment `@dependabot rebase` once by hand on an
-   eligible PR that was already waiting before activation.
+   Remove the variable to stop the queue. The queue starts with the next
+   Dependabot PR run or push to `main`; to start it sooner, comment
+   `@dependabot rebase` by hand on one eligible PR that is waiting.
 
 This job uses GitHub's SHA-conditional merge API after verification. The repository
 auto-merge setting can stay disabled. For an existing PR, a fresh Checks run can
