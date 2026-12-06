@@ -162,6 +162,7 @@ jobs:
           E2E_RESULT: ${{ needs.e2e.result }}
           UPLOAD_RESULT: ${{ needs.upload.result }}
           CHECKS_RESULT: ${{ github.event.workflow_run.conclusion }}
+          AUTOMERGE_ENABLED: ${{ vars.DEPENDABOT_AUTOMERGE_ENABLED }}
         with:
           script: |
             const passed = process.env.E2E_RESULT === 'success' && process.env.UPLOAD_RESULT === 'success';
@@ -173,7 +174,11 @@ jobs:
               ...context.repo, sha: process.env.DEPLOY_SHA, state: passed ? 'success' : 'failure',
               context: 'preview/e2e', description: passed ? result : 'Preview verification failed', target_url: runUrl,
             });
-            await github.rest.issues.createComment({ ...context.repo, issue_number: Number(process.env.PR_NUMBER), body });
+            // A passing Dependabot PR is merged or explained by report-dependabot instead.
+            const automerge = process.env.AUTOMERGE_ENABLED === 'true' && context.payload.workflow_run.head_branch.startsWith('dependabot/');
+            if (!passed || !automerge) {
+              await github.rest.issues.createComment({ ...context.repo, issue_number: Number(process.env.PR_NUMBER), body });
+            }
             await core.summary.addHeading(result).addRaw(body).write();
 
   classify-dependabot:
@@ -191,6 +196,7 @@ jobs:
       EXPECTED_SHA: ${{ needs.identify.outputs.sha }}
     outputs:
       subject: ${{ steps.eligible.outputs.subject }}
+      reason: ${{ steps.eligible.outputs.reason }}
       workflow_update: ${{ steps.eligible.outputs.workflow_update }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -210,29 +216,18 @@ jobs:
         with:
           result-encoding: string
           script: |
-            const { isCurrentDependabotPull, eligibleBumpSubject } = require('./scripts/deployment/dependabot-automerge.mjs');
-            const { EXPECTED_SHA: sha, GITHUB_REPOSITORY: repository } = process.env;
-            const { data: pull } = await github.rest.pulls.get({
-              ...context.repo, pull_number: Number(process.env.PR_NUMBER),
+            const { classifyDependabotPull } = require('./scripts/deployment/dependabot-automerge.mjs');
+            const result = await classifyDependabotPull({
+              github, repo: context.repo, repository: process.env.GITHUB_REPOSITORY,
+              number: Number(process.env.PR_NUMBER), sha: process.env.EXPECTED_SHA,
+              allowedActionRefs: process.env.ALLOWED_ACTION_REFS,
             });
-            if (!isCurrentDependabotPull(pull, repository, sha)) return false;
-            const { data: commit } = await github.rest.repos.getCommit({ ...context.repo, ref: sha });
-            if (commit.files?.length !== pull.changed_files) return false;
-            let locks;
-            if (commit.parents.length === 1 && commit.files.some(file => file.filename === 'pnpm-lock.yaml')) {
-              const { parse } = require('yaml');
-              locks = await Promise.all([commit.parents[0].sha, sha].map(async ref => {
-                const { data } = await github.rest.repos.getContent({
-                  ...context.repo, path: 'pnpm-lock.yaml', ref,
-                });
-                if (data.type !== 'file' || data.encoding !== 'base64') return null;
-                return parse(Buffer.from(data.content, 'base64').toString('utf8'));
-              }));
+            if (!result.subject) {
+              core.setOutput('reason', result.reason);
+              return false;
             }
-            const subject = eligibleBumpSubject(commit, sha, process.env.ALLOWED_ACTION_REFS, locks);
-            if (!subject) return false;
-            core.setOutput('subject', subject);
-            core.setOutput('workflow_update', String(commit.files[0].filename.startsWith('.github/workflows/')));
+            core.setOutput('subject', result.subject);
+            core.setOutput('workflow_update', String(result.workflowUpdate));
             return true;
 
   merge-dependabot:
@@ -246,6 +241,9 @@ jobs:
     env:
       PR_NUMBER: ${{ needs.identify.outputs.pr }}
       EXPECTED_SHA: ${{ needs.identify.outputs.sha }}
+    outputs:
+      merged: ${{ steps.merge.outputs.merged }}
+      refused: ${{ steps.merge.outputs.refused }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -262,6 +260,7 @@ jobs:
           permission-pull-requests: read
           permission-workflows: ${{ needs.classify-dependabot.outputs.workflow_update == 'true' && 'write' || '' }}
       - name: Squash merge the exact checked commit
+        id: merge
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
         env:
           COMMIT_SUBJECT: ${{ needs.classify-dependabot.outputs.subject }}
@@ -272,9 +271,159 @@ jobs:
             const { EXPECTED_SHA: sha, GITHUB_REPOSITORY: repository } = process.env;
             const params = { ...context.repo, pull_number: Number(process.env.PR_NUMBER) };
             const { data: pull } = await github.rest.pulls.get(params);
-            if (!isCurrentDependabotPull(pull, repository, sha)) return;
-            const { data: result } = await github.rest.pulls.merge({
-              ...params, sha, merge_method: 'squash', commit_title: process.env.COMMIT_SUBJECT,
-              commit_message: `Dependabot update from PR #${pull.number}.`,
+            if (!isCurrentDependabotPull(pull, repository, sha)) {
+              return core.setOutput('refused', 'the PR changed after it was checked');
+            }
+            try {
+              const { data: result } = await github.rest.pulls.merge({
+                ...params, sha, merge_method: 'squash', commit_title: process.env.COMMIT_SUBJECT,
+                commit_message: `Dependabot update from PR #${pull.number}.`,
+              });
+              if (!result.merged) return core.setFailed(result.message);
+              core.setOutput('merged', 'true');
+            } catch (error) {
+              // 405 and 409 mean GitHub's merge rules refused this head, e.g. it is
+              // behind main. That is an expected outcome, reported on the PR.
+              if (error.status !== 405 && error.status !== 409) throw error;
+              core.setOutput('refused', error.message);
+              core.notice(`Not merged: ${error.message}`);
+            }
+
+  report-dependabot:
+    needs: [identify, upload, classify-dependabot, merge-dependabot]
+    if: >-
+      always() &&
+      needs.classify-dependabot.result != 'skipped' &&
+      needs.merge-dependabot.outputs.merged != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Tell the developer why this update stays open
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        env:
+          PR_NUMBER: ${{ needs.identify.outputs.pr }}
+          EXPECTED_SHA: ${{ needs.identify.outputs.sha }}
+          VERSION_URL: ${{ needs.upload.outputs.version_url }}
+          ELIGIBLE: ${{ needs.classify-dependabot.outputs.subject != '' }}
+          REASON: ${{ needs.classify-dependabot.outputs.reason }}
+          REFUSED: ${{ needs.merge-dependabot.outputs.refused }}
+          CLASSIFY_RESULT: ${{ needs.classify-dependabot.result }}
+          MERGE_RESULT: ${{ needs.merge-dependabot.result }}
+          REBASE_ENABLED: ${{ vars.DEPENDABOT_REBASE_ENABLED }}
+        with:
+          script: |
+            const { EXPECTED_SHA: sha, REASON, REFUSED, CLASSIFY_RESULT, MERGE_RESULT } = process.env;
+            const issue = { ...context.repo, issue_number: Number(process.env.PR_NUMBER) };
+            const { data: pull } = await github.rest.pulls.get({ ...context.repo, pull_number: issue.issue_number });
+            if (pull.state !== 'open' || pull.head.sha !== sha) return;
+            let why;
+            if (process.env.ELIGIBLE !== 'true') {
+              why = REASON ? `Not merged automatically: ${REASON}.` : `Not merged automatically: the classification job ended as ${CLASSIFY_RESULT}.`;
+            } else if (REFUSED) {
+              if (process.env.REBASE_ENABLED === 'true') {
+                // Behind main is routine: the rebase queue retries it without a comment.
+                const { data: comparison } = await github.rest.repos.compareCommitsWithBasehead({
+                  ...context.repo, basehead: `main...${sha}`,
+                });
+                if (comparison.behind_by > 0) return core.notice(`Waiting for its turn in the rebase queue: ${REFUSED}`);
+              }
+              why = `Eligible for automatic merge, but GitHub refused it: ${REFUSED}. If the branch is behind \`main\`, ask Dependabot to rebase it; the fresh checks start a new attempt.`;
+            } else {
+              why = `Eligible for automatic merge, but the merge job ended as ${MERGE_RESULT}.`;
+            }
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const body = `@${context.repo.owner} **Needs developer attention**\n\n${why}\n\nChecks and preview E2E passed for this commit.\nCommit: \`${sha}\`\nVersion preview: ${process.env.VERSION_URL || '(not uploaded)'}\nRun: ${runUrl}`;
+            await github.rest.issues.createComment({ ...issue, body });
+            await core.summary.addHeading('Dependabot update left open').addRaw(why).write();
+
+  next-dependabot:
+    needs: [classify-dependabot, merge-dependabot]
+    if: >-
+      always() &&
+      vars.DEPENDABOT_REBASE_ENABLED == 'true' &&
+      needs.classify-dependabot.outputs.subject != '' &&
+      (needs.merge-dependabot.outputs.merged == 'true' || needs.merge-dependabot.outputs.refused != '')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: read
+    outputs:
+      pr: ${{ steps.next.outputs.pr }}
+      sha: ${{ steps.next.outputs.sha }}
+      since: ${{ steps.next.outputs.since }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@f40ffcd9367d9f12939873eb1018b921a783ffaa # v4
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version-file: .nvmrc
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Pick the oldest eligible PR that is behind main
+        id: next
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        env:
+          ALLOWED_ACTION_REFS: ${{ vars.DEPENDABOT_AUTOMERGE_ALLOWED_ACTION_REFS }}
+        with:
+          script: |
+            const { nextRebaseCandidate } = require('./scripts/deployment/dependabot-automerge.mjs');
+            const next = await nextRebaseCandidate({
+              github, repo: context.repo, repository: process.env.GITHUB_REPOSITORY,
+              allowedActionRefs: process.env.ALLOWED_ACTION_REFS,
             });
-            if (!result.merged) core.setFailed(result.message);
+            if (!next) return core.notice('No rebase needed: nothing eligible is behind main, or one update is already in flight.');
+            core.setOutput('pr', String(next.number));
+            core.setOutput('sha', next.sha);
+            core.setOutput('since', next.since ?? '');
+
+  rebase-dependabot:
+    needs: next-dependabot
+    if: always() && needs.next-dependabot.outputs.pr != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: dependabot-automerge
+    concurrency:
+      group: dependabot-rebase-queue
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      pull-requests: read
+    env:
+      PR_NUMBER: ${{ needs.next-dependabot.outputs.pr }}
+      EXPECTED_SHA: ${{ needs.next-dependabot.outputs.sha }}
+      SINCE: ${{ needs.next-dependabot.outputs.since }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - name: Recheck the PR and skip a request that is already pending
+        id: recheck
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        with:
+          script: |
+            const { hasPendingRebaseRequest } = require('./scripts/deployment/dependabot-automerge.mjs');
+            const number = Number(process.env.PR_NUMBER);
+            const { data: pull } = await github.rest.pulls.get({ ...context.repo, pull_number: number });
+            if (pull.state !== 'open' || pull.user.login !== 'dependabot[bot]' || pull.head.sha !== process.env.EXPECTED_SHA) return;
+            if (await hasPendingRebaseRequest({ github, repo: context.repo, number, since: process.env.SINCE })) return;
+            core.setOutput('request', 'true');
+      # Dependabot only obeys commands from a user with push access, so this one
+      # comment is posted with the developer's repository-scoped token.
+      - name: Ask Dependabot to rebase
+        if: steps.recheck.outputs.request == 'true'
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        with:
+          github-token: ${{ secrets.DEPENDABOT_REBASE_TOKEN }}
+          script: |
+            const { rebaseCommand } = require('./scripts/deployment/dependabot-automerge.mjs');
+            await github.rest.issues.createComment({
+              ...context.repo, issue_number: Number(process.env.PR_NUMBER), body: rebaseCommand,
+            });

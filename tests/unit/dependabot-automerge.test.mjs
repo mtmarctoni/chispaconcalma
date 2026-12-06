@@ -6,6 +6,10 @@ import { parse } from 'yaml';
 import {
   isCurrentDependabotPull,
   eligibleBumpSubject,
+  bumpRejectionReason,
+  hasPendingRebaseRequest,
+  nextRebaseCandidate,
+  rebaseCommand,
 } from '../../scripts/deployment/dependabot-automerge.mjs';
 
 const sha = 'a'.repeat(40);
@@ -399,4 +403,500 @@ test('the merge job waits for successful Preview and sends GitHub the checked he
     merge.with.script,
     /pulls\.merge\(\{\s*\.\.\.params, sha, merge_method: 'squash'/,
   );
+});
+
+test('every refused bump gets a reason the developer can act on', () => {
+  const reason = (bump) => {
+    assert.equal(eligibleBumpSubject(bump, sha), null);
+    return bumpRejectionReason(bump, sha);
+  };
+  const bump = signedBump('1.2.3', '1.3.0');
+  assert.match(
+    reason(signedBump('1.2.3', '2.0.0')),
+    /1\.2\.3 to 2\.0\.0.*major/,
+  );
+  assert.match(reason(signedBump('1.2.3', '1.3.0-rc.1')), /prerelease/);
+  assert.match(
+    reason({ ...bump, author: { login: 'contributor' } }),
+    /not authored by Dependabot/,
+  );
+  assert.match(
+    reason({
+      ...bump,
+      commit: { ...bump.commit, verification: { verified: false } },
+    }),
+    /no verified signature/,
+  );
+  assert.match(
+    reason({ ...bump, files: [...bump.files, modifiedFile('README.md')] }),
+    /more than the urllib3 version pin/,
+  );
+  assert.match(
+    reason({ ...bump, files: [modifiedFile('pnpm-lock.yaml')] }),
+    /pnpm-lock\.yaml changes more than urllib3/,
+  );
+  assert.match(
+    bumpRejectionReason(bump, 'b'.repeat(40)),
+    /no longer the PR head/,
+  );
+});
+
+const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+async function previewJob(name) {
+  const preview = parse(
+    await readFile('.github/workflows/preview.yml', 'utf8'),
+  );
+  return preview.jobs[name];
+}
+function runScript(script, { env, github, context, core }) {
+  return new AsyncFunction(
+    'require',
+    'process',
+    'github',
+    'context',
+    'core',
+    script,
+  )(
+    createRequire(new URL('../../package.json', import.meta.url)),
+    { env },
+    github,
+    {
+      repo: { owner: 'mtmarctoni', repo: 'chispaconcalma' },
+      serverUrl: 'https://github.com',
+      runId: 1,
+      ...context,
+    },
+    core,
+  );
+}
+function recordingCore() {
+  const outputs = {};
+  const summary = { addHeading: () => summary, addRaw: () => summary };
+  summary.write = async () => {};
+  return {
+    outputs,
+    failed: [],
+    setOutput: (key, value) => (outputs[key] = value),
+    setFailed(message) {
+      this.failed.push(message);
+    },
+    notice() {},
+    summary,
+  };
+}
+
+test('classification reports why a Dependabot PR is not eligible', async () => {
+  const job = await previewJob('classify-dependabot');
+  assert.equal(job.outputs.reason, '${{ steps.eligible.outputs.reason }}');
+  const { script } = job.steps.find((step) => step.id === 'eligible').with;
+  const core = recordingCore();
+  const result = await runScript(script, {
+    env: { EXPECTED_SHA: sha, GITHUB_REPOSITORY: repository, PR_NUMBER: '1' },
+    github: {
+      rest: {
+        pulls: {
+          get: async () => ({ data: { ...pull, changed_files: 1 } }),
+        },
+        repos: {
+          getCommit: async () => ({ data: signedBump('1.2.3', '2.0.0') }),
+        },
+      },
+    },
+    core,
+  });
+  assert.equal(result, false);
+  assert.equal(core.outputs.subject, undefined);
+  assert.match(core.outputs.reason, /major/);
+});
+
+test('a merge GitHub refuses is reported, while other errors fail the job', async () => {
+  const job = await previewJob('merge-dependabot');
+  assert.equal(job.outputs.merged, '${{ steps.merge.outputs.merged }}');
+  assert.equal(job.outputs.refused, '${{ steps.merge.outputs.refused }}');
+  const { script } = job.steps.at(-1).with;
+  const attempt = async (merge) => {
+    const core = recordingCore();
+    await runScript(script, {
+      env: { EXPECTED_SHA: sha, GITHUB_REPOSITORY: repository, PR_NUMBER: '1' },
+      github: {
+        rest: { pulls: { get: async () => ({ data: pull }), merge } },
+      },
+      core,
+    });
+    return core;
+  };
+  const refusal = (status) => async () => {
+    throw Object.assign(new Error('Repository rule violations found'), {
+      status,
+    });
+  };
+
+  const merged = await attempt(async () => ({ data: { merged: true } }));
+  assert.deepEqual(merged.outputs, { merged: 'true' });
+  for (const status of [405, 409]) {
+    const refused = await attempt(refusal(status));
+    assert.deepEqual(refused.outputs, {
+      refused: 'Repository rule violations found',
+    });
+    assert.deepEqual(refused.failed, []);
+  }
+  await assert.rejects(attempt(refusal(403)), /rule violations/);
+  await assert.rejects(attempt(refusal(500)), /rule violations/);
+  const unmerged = await attempt(async () => ({
+    data: { merged: false, message: 'not merged' },
+  }));
+  assert.deepEqual(unmerged.failed, ['not merged']);
+  assert.deepEqual(unmerged.outputs, {});
+});
+
+test('an unmerged Dependabot PR gets one comment explaining why', async () => {
+  const job = await previewJob('report-dependabot');
+  assert.deepEqual(job.needs, [
+    'identify',
+    'upload',
+    'classify-dependabot',
+    'merge-dependabot',
+  ]);
+  assert.match(job.if, /always\(\)/);
+  assert.match(job.if, /classify-dependabot\.result != 'skipped'/);
+  assert.match(job.if, /merge-dependabot\.outputs\.merged != 'true'/);
+  assert.deepEqual(job.permissions, {
+    contents: 'read',
+    'pull-requests': 'write',
+  });
+  assert.equal(job.environment, undefined);
+  assert.doesNotMatch(JSON.stringify(job), /secrets\./);
+
+  const [{ with: action }] = job.steps;
+  const report = async (env, head = sha) => {
+    const comments = [];
+    await runScript(action.script, {
+      env: { EXPECTED_SHA: sha, PR_NUMBER: '7', ...env },
+      github: {
+        rest: {
+          pulls: {
+            get: async () => ({
+              data: { state: 'open', head: { sha: head } },
+            }),
+          },
+          issues: { createComment: async (comment) => comments.push(comment) },
+          repos: {
+            compareCommitsWithBasehead: async () => ({
+              data: { behind_by: env.BEHIND_BY },
+            }),
+          },
+        },
+      },
+      core: recordingCore(),
+    });
+    return comments;
+  };
+
+  const [manual] = await report({
+    ELIGIBLE: 'false',
+    REASON: '1.2.3 to 2.0.0 is a major or non-forward change',
+  });
+  assert.equal(manual.issue_number, 7);
+  assert.match(manual.body, /Not merged automatically: 1\.2\.3 to 2\.0\.0/);
+  const [behind] = await report({
+    ELIGIBLE: 'true',
+    REFUSED: 'Repository rule violations found',
+  });
+  assert.match(behind.body, /GitHub refused it: Repository rule violations/);
+  // A Dependabot command inside a bot comment would be parsed by Dependabot.
+  assert.doesNotMatch(behind.body, /@dependabot/);
+  // With the rebase queue on, being behind main is routine and stays quiet.
+  const queued = { ...{ ELIGIBLE: 'true', REFUSED: 'rule violations' } };
+  assert.equal(
+    job.steps[0].env.REBASE_ENABLED,
+    '${{ vars.DEPENDABOT_REBASE_ENABLED }}',
+  );
+  assert.deepEqual(
+    await report({ ...queued, REBASE_ENABLED: 'true', BEHIND_BY: 2 }),
+    [],
+  );
+  assert.equal(
+    (await report({ ...queued, REBASE_ENABLED: 'true', BEHIND_BY: 0 })).length,
+    1,
+  );
+  const [crashed] = await report({
+    ELIGIBLE: 'false',
+    CLASSIFY_RESULT: 'failure',
+  });
+  assert.match(crashed.body, /classification job ended as failure/);
+  const [failed] = await report({ ELIGIBLE: 'true', MERGE_RESULT: 'failure' });
+  assert.match(failed.body, /merge job ended as failure/);
+  assert.deepEqual(await report({ ELIGIBLE: 'false' }, 'b'.repeat(40)), []);
+});
+
+test('a passing Dependabot PR is not announced as ready for review', async () => {
+  const job = await previewJob('notify');
+  const step = job.steps.at(-1);
+  assert.equal(
+    step.env.AUTOMERGE_ENABLED,
+    '${{ vars.DEPENDABOT_AUTOMERGE_ENABLED }}',
+  );
+  const notify = async (branch, enabled, e2e = 'success') => {
+    const calls = { comments: 0, statuses: [] };
+    await runScript(step.with.script, {
+      env: {
+        DEPLOY_SHA: sha,
+        PR_NUMBER: '7',
+        E2E_RESULT: e2e,
+        UPLOAD_RESULT: 'success',
+        AUTOMERGE_ENABLED: enabled,
+      },
+      github: {
+        rest: {
+          repos: {
+            createCommitStatus: async ({ state }) => calls.statuses.push(state),
+          },
+          issues: { createComment: async () => (calls.comments += 1) },
+        },
+      },
+      context: {
+        payload: { workflow_run: { head_branch: branch, html_url: 'checks' } },
+      },
+      core: recordingCore(),
+    });
+    return calls;
+  };
+  const dependabot = 'dependabot/pip/urllib3-2.8.0';
+  assert.deepEqual(await notify(dependabot, 'true'), {
+    comments: 0,
+    statuses: ['success'],
+  });
+  assert.equal((await notify(dependabot, 'true', 'failure')).comments, 1);
+  assert.equal((await notify(dependabot, '')).comments, 1);
+  assert.equal((await notify('owner/new-hero', 'true')).comments, 1);
+});
+
+// A fake repository: each PR is an eligible pip bump unless stated otherwise.
+function fakeGitHub(pulls) {
+  const bySha = new Map(pulls.map((entry) => [entry.sha, entry]));
+  const byNumber = new Map(pulls.map((entry) => [entry.number, entry]));
+  const rest = {
+    pulls: {
+      list: 'pulls.list',
+      get: async ({ pull_number: number }) => {
+        const entry = byNumber.get(number);
+        return {
+          data: {
+            ...pull,
+            user: entry.user ?? author,
+            head: { sha: entry.sha, repo },
+            changed_files: 1,
+          },
+        };
+      },
+    },
+    issues: { listComments: 'issues.listComments' },
+    repos: {
+      getCommit: async ({ ref }) => {
+        const bump = signedBump('1.2.3', bySha.get(ref).to ?? '1.2.4');
+        return {
+          data: {
+            ...bump,
+            sha: ref,
+            commit: { ...bump.commit, committer: { date: bySha.get(ref).at } },
+          },
+        };
+      },
+      compareCommitsWithBasehead: async ({ basehead }) => ({
+        data: { behind_by: bySha.get(basehead.split('...')[1]).behind ?? 1 },
+      }),
+      getCombinedStatusForRef: async ({ ref }) => ({
+        data: { state: bySha.get(ref).status ?? 'pending' },
+      }),
+    },
+  };
+  return {
+    rest,
+    paginate: async (endpoint, params) =>
+      endpoint === 'pulls.list'
+        ? pulls.map((entry) => ({
+            number: entry.number,
+            user: entry.user ?? author,
+            head: { sha: entry.sha },
+          }))
+        : (byNumber.get(params.issue_number).comments ?? []),
+  };
+}
+const head = (letter) => letter.repeat(40);
+const at = '2026-12-05T20:00:00Z';
+const now = Date.parse('2026-12-05T20:30:00Z');
+const pick = (pulls) =>
+  nextRebaseCandidate({
+    github: fakeGitHub(pulls),
+    repo: { owner: 'mtmarctoni', repo: 'chispaconcalma' },
+    repository,
+    now,
+  });
+
+test('the rebase queue picks the oldest eligible PR that is behind main', async () => {
+  assert.deepEqual(
+    await pick([
+      { number: 5, sha: head('c'), at, to: '2.0.0' },
+      { number: 6, sha: head('d'), at, user: { login: 'contributor' } },
+      { number: 7, sha: head('e'), at },
+      { number: 8, sha: head('f'), at },
+    ]),
+    { number: 7, sha: head('e'), since: at },
+  );
+  assert.equal(await pick([]), null);
+  assert.equal(
+    await pick([{ number: 5, sha: head('c'), at, to: '2.0.0' }]),
+    null,
+  );
+});
+
+test('the rebase queue waits while another eligible update is in flight', async () => {
+  const behind = { number: 7, sha: head('e'), at };
+  // Up to date with checks pending or passed: its own run will merge it.
+  for (const status of ['pending', 'success']) {
+    assert.equal(
+      await pick([
+        behind,
+        { number: 8, sha: head('f'), at, behind: 0, status },
+      ]),
+      null,
+    );
+  }
+  // An up-to-date PR whose checks failed must not starve the others.
+  assert.equal(
+    (
+      await pick([
+        { number: 6, sha: head('d'), at, behind: 0, status: 'failure' },
+        behind,
+      ])
+    ).number,
+    7,
+  );
+  // A rebase already requested on any behind PR also holds the queue.
+  const requested = [
+    { body: `${rebaseCommand}\n`, created_at: '2026-12-05T20:10:00Z' },
+  ];
+  assert.equal(
+    await pick([
+      behind,
+      { number: 8, sha: head('f'), at, comments: requested },
+    ]),
+    null,
+  );
+});
+
+test('a rebase request stops counting once Dependabot pushed or an hour passed', async () => {
+  const pending = (created_at, since, body = rebaseCommand) =>
+    hasPendingRebaseRequest({
+      github: {
+        rest: { issues: {} },
+        paginate: async () => [{ body, created_at }],
+      },
+      repo: {},
+      number: 7,
+      since,
+      now,
+    });
+  assert.equal(rebaseCommand, '@dependabot rebase');
+  assert.equal(await pending('2026-12-05T20:10:00Z', at), true);
+  assert.equal(await pending('2026-12-05T19:50:00Z', at), false);
+  assert.equal(
+    await pending('2026-12-05T19:20:00Z', '2026-12-05T19:00:00Z'),
+    false,
+  );
+  assert.equal(await pending('2026-12-05T20:10:00Z', ''), true);
+  assert.equal(
+    await pending(
+      '2026-12-05T20:10:00Z',
+      at,
+      'Please do not @dependabot rebase',
+    ),
+    false,
+  );
+});
+
+test('only the rebase job holds the developer token, and only to post the command', async () => {
+  const next = await previewJob('next-dependabot');
+  assert.match(next.if, /vars\.DEPENDABOT_REBASE_ENABLED == 'true'/);
+  assert.match(next.if, /classify-dependabot\.outputs\.subject != ''/);
+  assert.match(
+    next.if,
+    /outputs\.merged == 'true' \|\| .*outputs\.refused != ''/,
+  );
+  assert.equal(next.environment, undefined);
+  assert.deepEqual(next.permissions, {
+    contents: 'read',
+    'pull-requests': 'read',
+    statuses: 'read',
+  });
+  assert.doesNotMatch(JSON.stringify(next), /secrets\./);
+
+  const job = await previewJob('rebase-dependabot');
+  assert.equal(job.environment, 'dependabot-automerge');
+  assert.equal(job.concurrency.group, 'dependabot-rebase-queue');
+  assert.deepEqual(job.permissions, {
+    contents: 'read',
+    'pull-requests': 'read',
+  });
+  const [, recheck, request] = job.steps;
+  assert.doesNotMatch(JSON.stringify(recheck), /secrets\./);
+  assert.equal(request.if, "steps.recheck.outputs.request == 'true'");
+  assert.equal(
+    request.with['github-token'],
+    '${{ secrets.DEPENDABOT_REBASE_TOKEN }}',
+  );
+
+  const run = async (pullChange, comments = []) => {
+    const core = recordingCore();
+    await runScript(recheck.with.script, {
+      env: { PR_NUMBER: '7', EXPECTED_SHA: sha, SINCE: at },
+      github: {
+        rest: {
+          pulls: {
+            get: async () => ({
+              data: {
+                state: 'open',
+                user: author,
+                head: { sha },
+                ...pullChange,
+              },
+            }),
+          },
+          issues: {},
+        },
+        paginate: async () => comments,
+      },
+      core,
+    });
+    return core.outputs;
+  };
+  assert.deepEqual(await run({}), { request: 'true' });
+  assert.deepEqual(await run({ state: 'closed' }), {});
+  assert.deepEqual(await run({ head: { sha: head('b') } }), {});
+  assert.deepEqual(await run({ user: { login: 'contributor' } }), {});
+  assert.deepEqual(
+    await run({}, [
+      { body: rebaseCommand, created_at: new Date().toISOString() },
+    ]),
+    {},
+  );
+
+  const posted = [];
+  await runScript(request.with.script, {
+    env: { PR_NUMBER: '7' },
+    github: {
+      rest: {
+        issues: { createComment: async (comment) => posted.push(comment) },
+      },
+    },
+    core: recordingCore(),
+  });
+  assert.deepEqual(posted, [
+    {
+      owner: 'mtmarctoni',
+      repo: 'chispaconcalma',
+      issue_number: 7,
+      body: '@dependabot rebase',
+    },
+  ]);
 });
