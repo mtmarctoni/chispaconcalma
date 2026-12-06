@@ -764,46 +764,61 @@ test('the attention reason is compared with the latest workflow comment', async 
   );
 });
 
-test('a passing Dependabot PR is not announced as ready for review', async () => {
+test('the preview comment mentions the developer only for PRs by others or failing bots', async () => {
   const job = await previewJob('notify');
   const step = job.steps.at(-1);
-  assert.equal(
-    step.env.AUTOMERGE_ENABLED,
-    '${{ vars.DEPENDABOT_AUTOMERGE_ENABLED }}',
-  );
-  const notify = async (branch, enabled, e2e = 'success') => {
-    const calls = { comments: 0, statuses: [] };
+  const notify = async (user, e2e = 'success') => {
+    const calls = { comments: [], statuses: [] };
     await runScript(step.with.script, {
       env: {
         DEPLOY_SHA: sha,
         PR_NUMBER: '7',
         E2E_RESULT: e2e,
         UPLOAD_RESULT: 'success',
-        AUTOMERGE_ENABLED: enabled,
       },
       github: {
         rest: {
+          pulls: {
+            get: async ({ pull_number }) => ({
+              data: { number: pull_number, user },
+            }),
+          },
           repos: {
             createCommitStatus: async ({ state }) => calls.statuses.push(state),
           },
-          issues: { createComment: async () => (calls.comments += 1) },
+          issues: {
+            createComment: async (comment) => calls.comments.push(comment),
+          },
         },
       },
       context: {
-        payload: { workflow_run: { head_branch: branch, html_url: 'checks' } },
+        payload: { workflow_run: { html_url: 'checks' } },
       },
       core: recordingCore(),
     });
     return calls;
   };
-  const dependabot = 'dependabot/pip/urllib3-2.8.0';
-  assert.deepEqual(await notify(dependabot, 'true'), {
-    comments: 0,
+  const owner = { login: 'yolanda', type: 'User' };
+  const developer = { login: 'mtmarctoni', type: 'User' };
+  const bot = { login: 'dependabot[bot]', type: 'Bot' };
+
+  const [ready] = (await notify(owner)).comments;
+  assert.equal(ready.issue_number, 7);
+  assert.match(ready.body, /^@mtmarctoni \*\*Ready for developer review\*\*/);
+  const [failing] = (await notify(owner, 'failure')).comments;
+  assert.match(failing.body, /^@mtmarctoni \*\*Not ready/);
+  // The developer's own PRs and passing bot PRs only get the commit status.
+  assert.deepEqual(await notify(developer), {
+    comments: [],
     statuses: ['success'],
   });
-  assert.equal((await notify(dependabot, 'true', 'failure')).comments, 1);
-  assert.equal((await notify(dependabot, '')).comments, 1);
-  assert.equal((await notify('owner/new-hero', 'true')).comments, 1);
+  assert.deepEqual(await notify(developer, 'failure'), {
+    comments: [],
+    statuses: ['failure'],
+  });
+  assert.deepEqual(await notify(bot), { comments: [], statuses: ['success'] });
+  // A failed bot preview never reaches report-dependabot, so it is announced here.
+  assert.equal((await notify(bot, 'failure')).comments.length, 1);
 });
 
 // A fake repository: each PR is an eligible pip bump unless stated otherwise.
