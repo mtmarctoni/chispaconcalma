@@ -175,7 +175,7 @@ jobs:
               context: 'preview/e2e', description: passed ? result : 'Preview verification failed', target_url: runUrl,
             });
             // A passing Dependabot PR is merged or explained by report-dependabot instead.
-            const automerge = process.env.AUTOMERGE_ENABLED === 'true' && context.payload.workflow_run.head_branch.startsWith('dependabot/');
+            const automerge = process.env.AUTOMERGE_ENABLED === 'true' && (context.payload.workflow_run.head_branch ?? '').startsWith('dependabot/');
             if (!passed || !automerge) {
               await github.rest.issues.createComment({ ...context.repo, issue_number: Number(process.env.PR_NUMBER), body });
             }
@@ -292,7 +292,7 @@ jobs:
   report-dependabot:
     needs: [identify, upload, classify-dependabot, merge-dependabot]
     if: >-
-      always() &&
+      !cancelled() &&
       needs.classify-dependabot.result != 'skipped' &&
       needs.merge-dependabot.outputs.merged != 'true'
     runs-on: ubuntu-latest
@@ -323,14 +323,16 @@ jobs:
             if (process.env.ELIGIBLE !== 'true') {
               why = REASON ? `Not merged automatically: ${REASON}.` : `Not merged automatically: the classification job ended as ${CLASSIFY_RESULT}.`;
             } else if (REFUSED) {
-              if (process.env.REBASE_ENABLED === 'true') {
-                // Behind main is routine: the rebase queue retries it without a comment.
-                const { data: comparison } = await github.rest.repos.compareCommitsWithBasehead({
-                  ...context.repo, basehead: `main...${sha}`,
-                });
-                if (comparison.behind_by > 0) return core.notice(`Waiting for its turn in the rebase queue: ${REFUSED}`);
-              }
-              why = `Eligible for automatic merge, but GitHub refused it: ${REFUSED}. If the branch is behind \`main\`, ask Dependabot to rebase it; the fresh checks start a new attempt.`;
+              const { data: comparison } = await github.rest.repos.compareCommitsWithBasehead({
+                ...context.repo, basehead: `main...${sha}`,
+              });
+              const behind = comparison.behind_by > 0;
+              // Behind main is routine: the rebase queue retries it without a comment.
+              if (behind && process.env.REBASE_ENABLED === 'true') return core.notice(`Waiting for its turn in the rebase queue: ${REFUSED}`);
+              const hint = behind
+                ? 'The branch is behind \`main\`: ask Dependabot to rebase it; the fresh checks start a new attempt.'
+                : 'The branch is up to date with \`main\`, so look for unresolved review threads or a changed merge rule.';
+              why = `Eligible for automatic merge, but GitHub refused it: ${REFUSED}. ${hint}`;
             } else {
               why = `Eligible for automatic merge, but the merge job ended as ${MERGE_RESULT}.`;
             }
@@ -340,12 +342,15 @@ jobs:
             await core.summary.addHeading('Dependabot update left open').addRaw(why).write();
 
   next-dependabot:
+    # Runs after every Dependabot PR's Checks, whatever their result, and after
+    # every Checks run of a push to main, so a broken link cannot end the queue.
     needs: [classify-dependabot, merge-dependabot]
     if: >-
-      always() &&
+      !cancelled() &&
       vars.DEPENDABOT_REBASE_ENABLED == 'true' &&
-      needs.classify-dependabot.outputs.subject != '' &&
-      (needs.merge-dependabot.outputs.merged == 'true' || needs.merge-dependabot.outputs.refused != '')
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      ((github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main') ||
+      (github.event.workflow_run.event == 'pull_request' && startsWith(github.event.workflow_run.head_branch, 'dependabot/')))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -385,7 +390,10 @@ jobs:
 
   rebase-dependabot:
     needs: next-dependabot
-    if: always() && needs.next-dependabot.outputs.pr != ''
+    if: >-
+      !cancelled() &&
+      needs.next-dependabot.result == 'success' &&
+      needs.next-dependabot.outputs.pr != ''
     runs-on: ubuntu-latest
     timeout-minutes: 5
     environment: dependabot-automerge

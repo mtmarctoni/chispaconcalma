@@ -7,6 +7,7 @@ import {
   isCurrentDependabotPull,
   eligibleBumpSubject,
   bumpRejectionReason,
+  classifyDependabotPull,
   hasPendingRebaseRequest,
   nextRebaseCandidate,
   rebaseCommand,
@@ -429,12 +430,20 @@ test('every refused bump gets a reason the developer can act on', () => {
   );
   assert.match(
     reason({ ...bump, files: [...bump.files, modifiedFile('README.md')] }),
-    /more than the urllib3 version pin/,
+    /more than the `urllib3` version pin/,
   );
   assert.match(
     reason({ ...bump, files: [modifiedFile('pnpm-lock.yaml')] }),
-    /pnpm-lock\.yaml changes more than urllib3/,
+    /pnpm-lock\.yaml changes more than `urllib3`/,
   );
+  // A scoped package name must not turn into a mention in the PR comment.
+  const scoped = signedBump(
+    '1.2.3',
+    '1.3.0',
+    'chore(deps-dev): bump @types/node from 1.2.3 to 1.3.0',
+  );
+  assert.doesNotMatch(reason(scoped).replaceAll(/`[^`]*`/g, ''), /@/);
+  assert.match(reason(scoped), /`@types\/node`/);
   assert.match(
     bumpRejectionReason(bump, 'b'.repeat(40)),
     /no longer the PR head/,
@@ -557,7 +566,8 @@ test('an unmerged Dependabot PR gets one comment explaining why', async () => {
     'classify-dependabot',
     'merge-dependabot',
   ]);
-  assert.match(job.if, /always\(\)/);
+  assert.match(job.if, /^!cancelled\(\) &&/);
+  assert.doesNotMatch(job.if, /always\(\)/);
   assert.match(job.if, /classify-dependabot\.result != 'skipped'/);
   assert.match(job.if, /merge-dependabot\.outputs\.merged != 'true'/);
   assert.deepEqual(job.permissions, {
@@ -576,7 +586,7 @@ test('an unmerged Dependabot PR gets one comment explaining why', async () => {
         rest: {
           pulls: {
             get: async () => ({
-              data: { state: 'open', head: { sha: head } },
+              data: { state: env.STATE ?? 'open', head: { sha: head } },
             }),
           },
           issues: { createComment: async (comment) => comments.push(comment) },
@@ -603,6 +613,16 @@ test('an unmerged Dependabot PR gets one comment explaining why', async () => {
     REFUSED: 'Repository rule violations found',
   });
   assert.match(behind.body, /GitHub refused it: Repository rule violations/);
+  assert.match(behind.body, /up to date with `main`.*review threads/);
+  // Without the queue, a branch that is behind needs the developer.
+  const [manualRebase] = await report({
+    ELIGIBLE: 'true',
+    REFUSED: 'rule violations',
+    BEHIND_BY: 3,
+  });
+  assert.match(manualRebase.body, /behind `main`: ask Dependabot to rebase/);
+  assert.doesNotMatch(manualRebase.body, /@dependabot/);
+  assert.deepEqual(await report({ ELIGIBLE: 'false', STATE: 'closed' }), []);
   // A Dependabot command inside a bot comment would be parsed by Dependabot.
   assert.doesNotMatch(behind.body, /@dependabot/);
   // With the rebase queue on, being behind main is routine and stays quiet.
@@ -693,6 +713,7 @@ function fakeGitHub(pulls) {
     issues: { listComments: 'issues.listComments' },
     repos: {
       getCommit: async ({ ref }) => {
+        if (bySha.get(ref).unreadable) throw new Error('Server Error');
         const bump = signedBump('1.2.3', bySha.get(ref).to ?? '1.2.4');
         return {
           data: {
@@ -706,7 +727,10 @@ function fakeGitHub(pulls) {
         data: { behind_by: bySha.get(basehead.split('...')[1]).behind ?? 1 },
       }),
       getCombinedStatusForRef: async ({ ref }) => ({
-        data: { state: bySha.get(ref).status ?? 'pending' },
+        data: {
+          state: bySha.get(ref).status ?? 'pending',
+          statuses: [{ updated_at: bySha.get(ref).statusAt ?? recently }],
+        },
       }),
     },
   };
@@ -725,6 +749,7 @@ function fakeGitHub(pulls) {
 const head = (letter) => letter.repeat(40);
 const at = '2026-12-05T20:00:00Z';
 const now = Date.parse('2026-12-05T20:30:00Z');
+const recently = '2026-12-05T20:25:00Z';
 const pick = (pulls) =>
   nextRebaseCandidate({
     github: fakeGitHub(pulls),
@@ -762,6 +787,30 @@ test('the rebase queue waits while another eligible update is in flight', async 
       null,
     );
   }
+  // The same holds when the in-flight PR is the older one.
+  assert.equal(
+    await pick([{ number: 6, sha: head('d'), at, behind: 0 }, behind]),
+    null,
+  );
+  // Up to date but quiet for too long, e.g. a refused merge or a cancelled
+  // run: it is not going to merge by itself and must not hold the queue.
+  for (const status of ['pending', 'success']) {
+    const stale = {
+      number: 6,
+      sha: head('d'),
+      at: '2026-12-05T19:00:00Z',
+      behind: 0,
+      status,
+      statusAt: '2026-12-05T19:59:00Z',
+    };
+    assert.equal((await pick([stale, behind])).number, 7);
+  }
+  // A PR that cannot be read is skipped instead of failing the whole queue.
+  assert.equal(
+    (await pick([{ number: 6, sha: head('d'), at, unreadable: true }, behind]))
+      .number,
+    7,
+  );
   // An up-to-date PR whose checks failed must not starve the others.
   assert.equal(
     (
@@ -774,7 +823,11 @@ test('the rebase queue waits while another eligible update is in flight', async 
   );
   // A rebase already requested on any behind PR also holds the queue.
   const requested = [
-    { body: `${rebaseCommand}\n`, created_at: '2026-12-05T20:10:00Z' },
+    {
+      body: `${rebaseCommand}\n`,
+      created_at: '2026-12-05T20:10:00Z',
+      author_association: 'OWNER',
+    },
   ];
   assert.equal(
     await pick([
@@ -786,11 +839,16 @@ test('the rebase queue waits while another eligible update is in flight', async 
 });
 
 test('a rebase request stops counting once Dependabot pushed or an hour passed', async () => {
-  const pending = (created_at, since, body = rebaseCommand) =>
+  const pending = (
+    created_at,
+    since,
+    body = rebaseCommand,
+    author_association = 'OWNER',
+  ) =>
     hasPendingRebaseRequest({
       github: {
         rest: { issues: {} },
-        paginate: async () => [{ body, created_at }],
+        paginate: async () => [{ body, created_at, author_association }],
       },
       repo: {},
       number: 7,
@@ -805,6 +863,19 @@ test('a rebase request stops counting once Dependabot pushed or an hour passed',
     false,
   );
   assert.equal(await pending('2026-12-05T20:10:00Z', ''), true);
+  // Anyone can comment on a public repository; only writers can hold the queue.
+  for (const [association, counts] of [
+    ['COLLABORATOR', true],
+    ['MEMBER', true],
+    ['CONTRIBUTOR', false],
+    ['NONE', false],
+    [null, false],
+  ]) {
+    assert.equal(
+      await pending('2026-12-05T20:10:00Z', at, rebaseCommand, association),
+      counts,
+    );
+  }
   assert.equal(
     await pending(
       '2026-12-05T20:10:00Z',
@@ -818,11 +889,20 @@ test('a rebase request stops counting once Dependabot pushed or an hour passed',
 test('only the rebase job holds the developer token, and only to post the command', async () => {
   const next = await previewJob('next-dependabot');
   assert.match(next.if, /vars\.DEPENDABOT_REBASE_ENABLED == 'true'/);
-  assert.match(next.if, /classify-dependabot\.outputs\.subject != ''/);
+  // The queue restarts from every Dependabot PR run and every push to main,
+  // never from a fork, and never in a cancelled run.
+  assert.match(next.if, /^!cancelled\(\) &&/);
+  assert.doesNotMatch(next.if, /always\(\)/);
+  assert.match(next.if, /head_repository\.full_name == github\.repository/);
   assert.match(
     next.if,
-    /outputs\.merged == 'true' \|\| .*outputs\.refused != ''/,
+    /workflow_run\.event == 'push' && github\.event\.workflow_run\.head_branch == 'main'/,
   );
+  assert.match(
+    next.if,
+    /workflow_run\.event == 'pull_request' && startsWith\(github\.event\.workflow_run\.head_branch, 'dependabot\/'\)/,
+  );
+  assert.deepEqual(next.needs, ['classify-dependabot', 'merge-dependabot']);
   assert.equal(next.environment, undefined);
   assert.deepEqual(next.permissions, {
     contents: 'read',
@@ -832,6 +912,19 @@ test('only the rebase job holds the developer token, and only to post the comman
   assert.doesNotMatch(JSON.stringify(next), /secrets\./);
 
   const job = await previewJob('rebase-dependabot');
+  assert.match(job.if, /^!cancelled\(\) &&/);
+  assert.match(job.if, /next-dependabot\.result == 'success'/);
+  assert.match(job.if, /next-dependabot\.outputs\.pr != ''/);
+  // The token appears once in the whole workflow, in a job that installs and
+  // runs nothing but the pinned checkout and github-script actions.
+  const source = await readFile('.github/workflows/preview.yml', 'utf8');
+  assert.equal(source.match(/DEPENDABOT_REBASE_TOKEN/g).length, 1);
+  assert.equal(job.steps.length, 3);
+  assert.ok(job.steps.every((step) => step.run === undefined));
+  assert.deepEqual(
+    job.steps.map((step) => step.uses.split('@')[0]),
+    ['actions/checkout', 'actions/github-script', 'actions/github-script'],
+  );
   assert.equal(job.environment, 'dependabot-automerge');
   assert.equal(job.concurrency.group, 'dependabot-rebase-queue');
   assert.deepEqual(job.permissions, {
@@ -876,7 +969,11 @@ test('only the rebase job holds the developer token, and only to post the comman
   assert.deepEqual(await run({ user: { login: 'contributor' } }), {});
   assert.deepEqual(
     await run({}, [
-      { body: rebaseCommand, created_at: new Date().toISOString() },
+      {
+        body: rebaseCommand,
+        created_at: new Date().toISOString(),
+        author_association: 'OWNER',
+      },
     ]),
     {},
   );
@@ -899,4 +996,68 @@ test('only the rebase job holds the developer token, and only to post the comman
       body: '@dependabot rebase',
     },
   ]);
+});
+
+test('classification reads both lockfiles from GitHub in parent, head order', async () => {
+  const subject = 'chore(deps-dev): bump @astrojs/check from 0.9.12 to 0.10.0';
+  const files = [
+    modifiedFile(
+      'package.json',
+      '@@ -27 +27 @@\n-    "@astrojs/check": "^0.9.12",\n+    "@astrojs/check": "^0.10.0",',
+    ),
+    modifiedFile(
+      'pnpm-lock.yaml',
+      "@@ -64,2 +64,2 @@\n-  '@astrojs/check@0.9.12':\n-    resolution: {integrity: sha512-old}\n+  '@astrojs/check@0.10.0':\n+    resolution: {integrity: sha512-new}",
+    ),
+  ];
+  const parent = 'b'.repeat(40);
+  const lockAt = {
+    [parent]: pnpmLock('@astrojs/check', '0.9.12'),
+    [sha]: pnpmLock('@astrojs/check', '0.10.0'),
+  };
+  const classify = (locks, commitChange = {}) =>
+    classifyDependabotPull({
+      github: {
+        rest: {
+          pulls: {
+            get: async () => ({ data: { ...pull, changed_files: 2 } }),
+          },
+          repos: {
+            getCommit: async () => ({
+              data: { ...signedBump('', '', subject), files, ...commitChange },
+            }),
+            getContent: async ({ path, ref }) => {
+              assert.equal(path, 'pnpm-lock.yaml');
+              return {
+                data: {
+                  type: 'file',
+                  encoding: 'base64',
+                  content: Buffer.from(JSON.stringify(locks[ref])).toString(
+                    'base64',
+                  ),
+                },
+              };
+            },
+          },
+        },
+      },
+      repo: {},
+      repository,
+      number: 1,
+      sha,
+    });
+  const accepted = await classify(lockAt);
+  assert.equal(accepted.subject, subject);
+  assert.equal(accepted.workflowUpdate, false);
+  // Swapped lockfiles describe a downgrade, which must be refused.
+  const swapped = await classify({
+    [parent]: lockAt[sha],
+    [sha]: lockAt[parent],
+  });
+  assert.equal(swapped.subject, undefined);
+  assert.match(swapped.reason, /pnpm-lock\.yaml changes more than/);
+  // A commit without exactly one parent never qualifies.
+  for (const parents of [undefined, [], [{ sha: parent }, { sha: parent }]]) {
+    assert.equal((await classify(lockAt, { parents })).subject, undefined);
+  }
 });

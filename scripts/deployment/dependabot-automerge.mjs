@@ -127,6 +127,9 @@ export async function classifyDependabotPull({
 
 export const rebaseCommand = '@dependabot rebase';
 const rebaseRequestLifetime = 60 * 60 * 1000;
+// Checks plus Preview take about ten minutes. An up-to-date PR that has been
+// quiet for longer is not on its way to a merge and must not hold the queue.
+const inFlightWindow = 30 * 60 * 1000;
 
 // A request counts as pending while Dependabot has not pushed a new head since,
 // and for at most an hour, so a lost request cannot block the queue forever.
@@ -143,8 +146,13 @@ export async function hasPendingRebaseRequest({
     per_page: 100,
   });
   const after = Math.max(Date.parse(since) || 0, now - rebaseRequestLifetime);
+  // Dependabot ignores the command from anyone without push access, so on a
+  // public repository an outsider's copy of it must not hold the queue.
   return comments.some(
     (comment) =>
+      ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(
+        comment.author_association,
+      ) &&
       comment.body?.trim() === rebaseCommand &&
       Date.parse(comment.created_at) > after,
   );
@@ -158,7 +166,7 @@ export async function nextRebaseCandidate({
   repo,
   repository,
   allowedActionRefs,
-  now,
+  now = Date.now(),
 }) {
   const pulls = await github.paginate(github.rest.pulls.list, {
     ...repo,
@@ -173,14 +181,20 @@ export async function nextRebaseCandidate({
     if (listed.user?.login !== dependabot) continue;
     const { number } = listed;
     const { sha } = listed.head;
-    const result = await classifyDependabotPull({
-      github,
-      repo,
-      repository,
-      number,
-      sha,
-      allowedActionRefs,
-    });
+    let result;
+    try {
+      result = await classifyDependabotPull({
+        github,
+        repo,
+        repository,
+        number,
+        sha,
+        allowedActionRefs,
+      });
+    } catch {
+      // One unreadable PR must not stop the queue for the others.
+      continue;
+    }
     if (!result.subject) continue;
     const { data: comparison } =
       await github.rest.repos.compareCommitsWithBasehead({
@@ -188,12 +202,20 @@ export async function nextRebaseCandidate({
         basehead: `main...${sha}`,
       });
     if (comparison.behind_by === 0) {
-      // Up to date: its own checks will merge it, unless they already failed.
+      // Up to date: its own checks will merge it, unless they failed or it has
+      // been waiting too long, e.g. after a refused merge or a cancelled run.
       const { data: status } = await github.rest.repos.getCombinedStatusForRef({
         ...repo,
         ref: sha,
       });
-      if (status.state !== 'failure') return null;
+      const lastActivity = Math.max(
+        Date.parse(result.committedAt) || 0,
+        ...(status.statuses ?? []).map(
+          (entry) => Date.parse(entry.updated_at) || 0,
+        ),
+      );
+      if (status.state !== 'failure' && now - lastActivity < inFlightWindow)
+        return null;
       continue;
     }
     const since = result.committedAt;
@@ -242,9 +264,11 @@ export function bumpRejectionReason(commit, sha) {
     return 'the commit subject is not a single "bump NAME from X.Y.Z to X.Y.Z"; grouped, prerelease and SHA-only updates stay manual';
   if (!bump.minorOrPatch)
     return `${bump.from.join('.')} to ${bump.to.join('.')} is a major or non-forward change`;
+  // Quoted as code: a scoped name such as @types/node must not become a mention.
+  const name = `\`${bump.name}\``;
   if (commit.files?.some((file) => file.filename === 'pnpm-lock.yaml'))
-    return `the manifest or pnpm-lock.yaml changes more than ${bump.name} and its own dependency tree`;
-  return `the diff changes more than the ${bump.name} version pin, or uses an action ref that is not approved`;
+    return `the manifest or pnpm-lock.yaml changes more than ${name} and its own dependency tree`;
+  return `the diff changes more than the ${name} version pin, or uses an action ref that is not approved`;
 }
 
 function isPnpmBump(files, name, from, to, locks) {
