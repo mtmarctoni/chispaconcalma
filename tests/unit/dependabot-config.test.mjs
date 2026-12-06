@@ -16,7 +16,8 @@ test('exact prerelease pins get no Dependabot version PRs before their stable re
     ...manifest.dependencies,
     ...manifest.devDependencies,
   }).filter(([, spec]) => prerelease.test(spec));
-  assert.ok(pins.length > 0, 'expected the current release-candidate pins');
+  // No pins is valid once the tooling is stable: the reverse check below then
+  // requires that no ignore rule is left behind.
 
   for (const [name, spec] of pins) {
     const [, stable] = spec.match(prerelease);
