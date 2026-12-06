@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import { newAnonymousRequestContext } from '../support/anonymous-request';
 import { assertDeployedRobots } from '../support/deployed-robots.mjs';
 
 test('protected site requires credentials for pages, metadata and assets', async ({
@@ -11,7 +12,7 @@ test('protected site requires credentials for pages, metadata and assets', async
     'Only live staging and production require Basic Auth',
   );
 
-  const anonymous = await playwright.request.newContext({ baseURL });
+  const anonymous = await newAnonymousRequestContext(playwright, baseURL);
   try {
     for (const path of [
       '/',
