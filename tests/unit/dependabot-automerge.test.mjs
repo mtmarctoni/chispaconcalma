@@ -1075,8 +1075,8 @@ test('Preview starts the rebase queue after Dependabot and main Checks only', as
     'pull-requests': 'read',
     statuses: 'read',
   });
-  // No secret is handed over: the called job reads its Environment's secret.
-  assert.equal(caller.secrets, undefined);
+  // Only the token's name is forwarded; nothing is inherited.
+  assert.deepEqual(Object.keys(caller.secrets), ['DEPENDABOT_REBASE_TOKEN']);
   assert.equal(caller.with, undefined);
 });
 
@@ -1088,7 +1088,7 @@ test('the rebase queue also runs hourly from main to retry a dropped request', a
     'workflow_dispatch',
   ]);
   assert.deepEqual(queue.on.schedule, [{ cron: '23 * * * *' }]);
-  assert.equal(queue.on.workflow_call, null);
+  assert.deepEqual(Object.keys(queue.on.workflow_call), ['secrets']);
   assert.equal(queue.on.workflow_dispatch, null);
   assert.deepEqual(queue.permissions, {});
   assert.deepEqual(Object.keys(queue.jobs), [
@@ -1139,19 +1139,36 @@ test('only the rebase job holds the developer token, and only to post the comman
   const job = await queueJob('rebase-dependabot');
   assert.equal(job.needs, 'next-dependabot');
   assert.equal(job.if, "needs.next-dependabot.outputs.pr != ''");
-  // The token appears once in all workflows, in a job that installs and
-  // runs nothing but the pinned checkout and github-script actions.
-  const workflows = await readdir('.github/workflows');
-  const uses = {};
-  for (const file of workflows) {
-    const source = await readFile(`.github/workflows/${file}`, 'utf8');
-    uses[file] = source.match(/DEPENDABOT_REBASE_TOKEN/g)?.length ?? 0;
+  // The token is read once in all workflows, in a job that installs and runs
+  // nothing but the pinned checkout and github-script actions. Preview only
+  // forwards its name: an Environment secret is empty in a called workflow
+  // unless the caller passes it.
+  const reads = {};
+  for (const file of await readdir('.github/workflows')) {
+    const workflow = parse(await readFile(`.github/workflows/${file}`, 'utf8'));
+    for (const [name, candidate] of Object.entries(workflow.jobs)) {
+      if (JSON.stringify(candidate).includes('DEPENDABOT_REBASE_TOKEN')) {
+        reads[`${file}:${name}`] = candidate;
+      }
+    }
   }
-  assert.equal(
-    Object.values(uses).reduce((sum, count) => sum + count, 0),
-    1,
+  assert.deepEqual(Object.keys(reads).sort(), [
+    'dependabot-rebase-queue.yml:rebase-dependabot',
+    'preview.yml:rebase-queue',
+  ]);
+  const caller = reads['preview.yml:rebase-queue'];
+  assert.equal(caller.uses, './.github/workflows/dependabot-rebase-queue.yml');
+  assert.equal(caller.steps, undefined);
+  assert.deepEqual(caller.secrets, {
+    DEPENDABOT_REBASE_TOKEN: '${{ secrets.DEPENDABOT_REBASE_TOKEN }}',
+  });
+  const queue = parse(
+    await readFile('.github/workflows/dependabot-rebase-queue.yml', 'utf8'),
   );
-  assert.equal(uses['dependabot-rebase-queue.yml'], 1);
+  assert.deepEqual(queue.on.workflow_call.secrets, {
+    DEPENDABOT_REBASE_TOKEN: { required: true },
+  });
+  assert.equal(JSON.stringify(job).match(/DEPENDABOT_REBASE_TOKEN/g).length, 1);
   assert.equal(job.steps.length, 3);
   assert.ok(job.steps.every((step) => step.run === undefined));
   assert.deepEqual(
