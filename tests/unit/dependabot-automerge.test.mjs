@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { readFile, readdir } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { test } from 'node:test';
 import { parse } from 'yaml';
@@ -9,6 +9,8 @@ import {
   bumpRejectionReason,
   classifyDependabotPull,
   hasPendingRebaseRequest,
+  isNewAttentionReason,
+  maxRebaseRequests,
   nextRebaseCandidate,
   rebaseCommand,
 } from '../../scripts/deployment/dependabot-automerge.mjs';
@@ -457,6 +459,10 @@ async function previewJob(name) {
   );
   return preview.jobs[name];
 }
+const queuePath = '.github/workflows/dependabot-rebase-queue.yml';
+async function queueJob(name) {
+  return parse(await readFile(queuePath, 'utf8')).jobs[name];
+}
 function runScript(script, { env, github, context, core }) {
   return new AsyncFunction(
     'require',
@@ -558,6 +564,12 @@ test('a merge GitHub refuses is reported, while other errors fail the job', asyn
   assert.deepEqual(unmerged.outputs, {});
 });
 
+function reportStep(job) {
+  return job.steps.find(
+    (step) => step.name === 'Tell the developer why this update stays open',
+  );
+}
+
 test('an unmerged Dependabot PR gets one comment explaining why', async () => {
   const job = await previewJob('report-dependabot');
   assert.deepEqual(job.needs, [
@@ -577,19 +589,23 @@ test('an unmerged Dependabot PR gets one comment explaining why', async () => {
   assert.equal(job.environment, undefined);
   assert.doesNotMatch(JSON.stringify(job), /secrets\./);
 
-  const [{ with: action }] = job.steps;
-  const report = async (env, head = sha) => {
+  const step = reportStep(job);
+  const report = async (env, head = sha, existing = []) => {
     const comments = [];
-    await runScript(action.script, {
+    await runScript(step.with.script, {
       env: { EXPECTED_SHA: sha, PR_NUMBER: '7', ...env },
       github: {
+        paginate: async (method, params) => (await method(params)).data,
         rest: {
           pulls: {
             get: async () => ({
               data: { state: env.STATE ?? 'open', head: { sha: head } },
             }),
           },
-          issues: { createComment: async (comment) => comments.push(comment) },
+          issues: {
+            createComment: async (comment) => comments.push(comment),
+            listComments: async () => ({ data: existing }),
+          },
           repos: {
             compareCommitsWithBasehead: async () => ({
               data: { behind_by: env.BEHIND_BY },
@@ -628,7 +644,7 @@ test('an unmerged Dependabot PR gets one comment explaining why', async () => {
   // With the rebase queue on, being behind main is routine and stays quiet.
   const queued = { ...{ ELIGIBLE: 'true', REFUSED: 'rule violations' } };
   assert.equal(
-    job.steps[0].env.REBASE_ENABLED,
+    step.env.REBASE_ENABLED,
     '${{ vars.DEPENDABOT_REBASE_ENABLED }}',
   );
   assert.deepEqual(
@@ -647,6 +663,101 @@ test('an unmerged Dependabot PR gets one comment explaining why', async () => {
   const [failed] = await report({ ELIGIBLE: 'true', MERGE_RESULT: 'failure' });
   assert.match(failed.body, /merge job ended as failure/);
   assert.deepEqual(await report({ ELIGIBLE: 'false' }, 'b'.repeat(40)), []);
+
+  // A Dependabot rebase reruns the job on a new head with the same reason.
+  const major = {
+    ELIGIBLE: 'false',
+    REASON: '6.5.0 to 7.2.0 is a major or non-forward change',
+  };
+  const bot = (body) => ({ user: { login: 'github-actions[bot]' }, body });
+  assert.match(
+    manual.body,
+    /^<!-- dependabot-attention: \S+ -->\n@mtmarctoni /,
+  );
+  const [first] = await report(major);
+  assert.deepEqual(await report(major, sha, [bot(first.body)]), []);
+  // The commit and run links change per head; only the reason is compared.
+  assert.deepEqual(
+    await report(major, sha, [bot(first.body.replace(sha, 'c'.repeat(40)))]),
+    [],
+  );
+  // A changed reason is posted again, compared with the latest comment only.
+  assert.equal(
+    (await report(major, sha, [bot(first.body), bot(manual.body)])).length,
+    1,
+  );
+  // Copying the workflow's comment does not silence it.
+  assert.equal(
+    (
+      await report(major, sha, [
+        { user: { login: 'someone' }, body: first.body },
+      ])
+    ).length,
+    1,
+  );
+});
+
+test('the attention reason is compared with the latest workflow comment', async () => {
+  const why =
+    'Not merged automatically: 6.5.0 to 7.2.0 is a major or non-forward change.';
+  const legacy = `@mtmarctoni **Needs developer attention**\n\n${why}\n\nChecks and preview E2E passed for this commit.\nCommit: \`${sha}\``;
+  const marked = (reason) =>
+    `<!-- dependabot-attention: ${encodeURIComponent(reason)} -->\n@mtmarctoni **Needs developer attention**\n\n(prose may change)`;
+  const bot = { login: 'github-actions[bot]' };
+  const isNew = (comments) =>
+    isNewAttentionReason({
+      github: {
+        paginate: async (method, params) => {
+          assert.deepEqual(params, {
+            owner: 'o',
+            repo: 'r',
+            issue_number: 7,
+            per_page: 100,
+          });
+          return comments;
+        },
+        rest: { issues: { listComments: () => {} } },
+      },
+      repo: { owner: 'o', repo: 'r' },
+      number: 7,
+      why,
+    });
+
+  assert.equal(await isNew([]), true);
+  // Comments posted before the hidden marker existed still count.
+  assert.equal(await isNew([{ user: bot, body: legacy }]), false);
+  // The marker decides, not the visible text.
+  assert.equal(await isNew([{ user: bot, body: marked(why) }]), false);
+  assert.equal(
+    await isNew([{ user: bot, body: marked('other reason') }]),
+    true,
+  );
+  assert.equal(
+    await isNew([
+      { user: bot, body: legacy },
+      { user: bot, body: marked('the classification job ended as failure') },
+    ]),
+    true,
+  );
+  // Another user's comment with the same text is ignored.
+  assert.equal(
+    await isNew([{ user: { login: 'someone' }, body: legacy }]),
+    true,
+  );
+  // Other workflow comments, such as "Ready for developer review", are skipped.
+  assert.equal(
+    await isNew([
+      { user: bot, body: legacy },
+      { user: bot, body: '@mtmarctoni **Ready for developer review**' },
+    ]),
+    false,
+  );
+  assert.equal(
+    await isNew([
+      { user: bot, body: '<!-- dependabot-attention: %E0%A4%A -->' },
+    ]),
+    true,
+  );
 });
 
 test('a passing Dependabot PR is not announced as ready for review', async () => {
@@ -838,6 +949,58 @@ test('the rebase queue waits while another eligible update is in flight', async 
   );
 });
 
+test('the rebase queue stops asking a head that ignored repeated requests', async () => {
+  const request = (created_at, author_association = 'OWNER') => ({
+    body: rebaseCommand,
+    created_at,
+    author_association,
+  });
+  const committed = '2026-12-05T17:00:00Z';
+  // None pending: the newest request is more than an hour old.
+  const dropped = [
+    request('2026-12-05T17:10:00Z'),
+    request('2026-12-05T18:15:00Z'),
+    request('2026-12-05T19:20:00Z'),
+  ];
+  const stuck = { number: 6, sha: head('d'), at: committed, comments: dropped };
+  const behind = { number: 7, sha: head('e'), at };
+  const pickWarning = async (pulls) => {
+    const warnings = [];
+    const next = await nextRebaseCandidate({
+      github: fakeGitHub(pulls),
+      repo: { owner: 'mtmarctoni', repo: 'chispaconcalma' },
+      repository,
+      now,
+      warn: (message) => warnings.push(message),
+    });
+    return { next, warnings };
+  };
+  assert.equal(maxRebaseRequests, 3);
+  // Dropped requests are retried until the limit.
+  const retried = await pickWarning([
+    { ...stuck, comments: dropped.slice(1) },
+    behind,
+  ]);
+  assert.equal(retried.next.number, 6);
+  assert.deepEqual(retried.warnings, []);
+  // At the limit, the PR is reported and the next one gets its turn.
+  const skipped = await pickWarning([stuck, behind]);
+  assert.equal(skipped.next.number, 7);
+  assert.deepEqual(skipped.warnings, [
+    'PR #6 ignored 3 rebase requests since its last commit; rebase it by hand.',
+  ]);
+  assert.equal((await pickWarning([stuck])).next, null);
+  // Requests before the current head, or from outsiders, do not count.
+  for (const comments of [
+    [request('2026-12-05T16:50:00Z'), ...dropped.slice(1)],
+    [request('2026-12-05T17:10:00Z', 'NONE'), ...dropped.slice(1)],
+  ]) {
+    const { next, warnings } = await pickWarning([{ ...stuck, comments }]);
+    assert.equal(next.number, 6);
+    assert.deepEqual(warnings, []);
+  }
+});
+
 test('a rebase request stops counting once Dependabot pushed or an hour passed', async () => {
   const pending = (
     created_at,
@@ -886,23 +1049,81 @@ test('a rebase request stops counting once Dependabot pushed or an hour passed',
   );
 });
 
-test('only the rebase job holds the developer token, and only to post the command', async () => {
-  const next = await previewJob('next-dependabot');
-  assert.match(next.if, /vars\.DEPENDABOT_REBASE_ENABLED == 'true'/);
+test('Preview starts the rebase queue after Dependabot and main Checks only', async () => {
+  const caller = await previewJob('rebase-queue');
+  assert.equal(caller.uses, `./${queuePath}`);
   // The queue restarts from every Dependabot PR run and every push to main,
   // never from a fork, and never in a cancelled run.
-  assert.match(next.if, /^!cancelled\(\) &&/);
-  assert.doesNotMatch(next.if, /always\(\)/);
-  assert.match(next.if, /head_repository\.full_name == github\.repository/);
+  assert.match(caller.if, /^!cancelled\(\) &&/);
+  assert.doesNotMatch(caller.if, /always\(\)/);
+  assert.match(caller.if, /head_repository\.full_name == github\.repository/);
   assert.match(
-    next.if,
+    caller.if,
     /workflow_run\.event == 'push' && github\.event\.workflow_run\.head_branch == 'main'/,
   );
   assert.match(
-    next.if,
+    caller.if,
     /workflow_run\.event == 'pull_request' && startsWith\(github\.event\.workflow_run\.head_branch, 'dependabot\/'\)/,
   );
-  assert.deepEqual(next.needs, ['classify-dependabot', 'merge-dependabot']);
+  assert.deepEqual(caller.needs, ['classify-dependabot', 'merge-dependabot']);
+  assert.deepEqual(caller.permissions, {
+    contents: 'read',
+    'pull-requests': 'read',
+    statuses: 'read',
+  });
+  // No secret is handed over: the called job reads its Environment's secret.
+  assert.equal(caller.secrets, undefined);
+  assert.equal(caller.with, undefined);
+});
+
+test('the rebase queue also runs hourly from main to retry a dropped request', async () => {
+  const queue = parse(await readFile(queuePath, 'utf8'));
+  assert.deepEqual(Object.keys(queue.on).sort(), [
+    'schedule',
+    'workflow_call',
+    'workflow_dispatch',
+  ]);
+  assert.deepEqual(queue.on.schedule, [{ cron: '23 * * * *' }]);
+  assert.equal(queue.on.workflow_call, null);
+  assert.equal(queue.on.workflow_dispatch, null);
+  assert.deepEqual(queue.permissions, {});
+  assert.deepEqual(Object.keys(queue.jobs), [
+    'next-dependabot',
+    'rebase-dependabot',
+  ]);
+  // Disabled, or dispatched from another branch: nothing runs, not even a
+  // runner. The Environment's main-only policy would refuse the token anyway.
+  const next = queue.jobs['next-dependabot'];
+  assert.equal(
+    next.if,
+    "vars.DEPENDABOT_REBASE_ENABLED == 'true' && github.ref == 'refs/heads/main'",
+  );
+  assert.equal(next.needs, undefined);
+  for (const job of Object.values(queue.jobs)) {
+    for (const step of job.steps.filter((s) =>
+      s.uses?.startsWith('actions/checkout@'),
+    )) {
+      assert.equal(step.with.ref, '${{ github.workflow_sha }}');
+      assert.equal(step.with['persist-credentials'], false);
+    }
+  }
+  // The queue reuses exactly the action pins the other workflows already use.
+  const others = (await readdir('.github/workflows'))
+    .filter((file) => file !== 'dependabot-rebase-queue.yml')
+    .map((file) => readFile(`.github/workflows/${file}`, 'utf8'));
+  const pinned = (await Promise.all(others)).join('\n');
+  for (const step of Object.values(queue.jobs).flatMap((job) => job.steps)) {
+    if (!step.uses) continue;
+    assert.match(step.uses, /^[\w-]+\/[\w-]+@[0-9a-f]{40}$/);
+    assert.ok(pinned.includes(step.uses), step.uses);
+  }
+  // Selection reports a PR that keeps ignoring requests as a warning.
+  const { script } = next.steps.find((step) => step.id === 'next').with;
+  assert.match(script, /warn: core\.warning/);
+});
+
+test('only the rebase job holds the developer token, and only to post the command', async () => {
+  const next = await queueJob('next-dependabot');
   assert.equal(next.environment, undefined);
   assert.deepEqual(next.permissions, {
     contents: 'read',
@@ -911,14 +1132,22 @@ test('only the rebase job holds the developer token, and only to post the comman
   });
   assert.doesNotMatch(JSON.stringify(next), /secrets\./);
 
-  const job = await previewJob('rebase-dependabot');
-  assert.match(job.if, /^!cancelled\(\) &&/);
-  assert.match(job.if, /next-dependabot\.result == 'success'/);
-  assert.match(job.if, /next-dependabot\.outputs\.pr != ''/);
-  // The token appears once in the whole workflow, in a job that installs and
+  const job = await queueJob('rebase-dependabot');
+  assert.equal(job.needs, 'next-dependabot');
+  assert.equal(job.if, "needs.next-dependabot.outputs.pr != ''");
+  // The token appears once in all workflows, in a job that installs and
   // runs nothing but the pinned checkout and github-script actions.
-  const source = await readFile('.github/workflows/preview.yml', 'utf8');
-  assert.equal(source.match(/DEPENDABOT_REBASE_TOKEN/g).length, 1);
+  const workflows = await readdir('.github/workflows');
+  const uses = {};
+  for (const file of workflows) {
+    const source = await readFile(`.github/workflows/${file}`, 'utf8');
+    uses[file] = source.match(/DEPENDABOT_REBASE_TOKEN/g)?.length ?? 0;
+  }
+  assert.equal(
+    Object.values(uses).reduce((sum, count) => sum + count, 0),
+    1,
+  );
+  assert.equal(uses['dependabot-rebase-queue.yml'], 1);
   assert.equal(job.steps.length, 3);
   assert.ok(job.steps.every((step) => step.run === undefined));
   assert.deepEqual(
@@ -927,6 +1156,7 @@ test('only the rebase job holds the developer token, and only to post the comman
   );
   assert.equal(job.environment, 'dependabot-automerge');
   assert.equal(job.concurrency.group, 'dependabot-rebase-queue');
+  assert.equal(job.concurrency['cancel-in-progress'], false);
   assert.deepEqual(job.permissions, {
     contents: 'read',
     'pull-requests': 'read',

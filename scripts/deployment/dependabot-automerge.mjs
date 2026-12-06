@@ -130,6 +130,33 @@ const rebaseRequestLifetime = 60 * 60 * 1000;
 // Checks plus Preview take about ten minutes. An up-to-date PR that has been
 // quiet for longer is not on its way to a merge and must not hold the queue.
 const inFlightWindow = 30 * 60 * 1000;
+// Dependabot sometimes drops a request, so the scheduled queue asks again after
+// an hour. A head that ignored this many requests needs the developer instead,
+// so a PR that Dependabot refuses to rebase is not asked every hour forever.
+export const maxRebaseRequests = 3;
+
+// Dependabot ignores the command from anyone without push access, so on a
+// public repository an outsider's copy of it must not count.
+async function rebaseRequestTimes({ github, repo, number }) {
+  const comments = await github.paginate(github.rest.issues.listComments, {
+    ...repo,
+    issue_number: number,
+    per_page: 100,
+  });
+  return comments
+    .filter(
+      (comment) =>
+        ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(
+          comment.author_association,
+        ) && comment.body?.trim() === rebaseCommand,
+    )
+    .map((comment) => Date.parse(comment.created_at));
+}
+
+function isPending(times, since, now) {
+  const after = Math.max(Date.parse(since) || 0, now - rebaseRequestLifetime);
+  return times.some((time) => time > after);
+}
 
 // A request counts as pending while Dependabot has not pushed a new head since,
 // and for at most an hour, so a lost request cannot block the queue forever.
@@ -140,22 +167,56 @@ export async function hasPendingRebaseRequest({
   since,
   now = Date.now(),
 }) {
+  return isPending(
+    await rebaseRequestTimes({ github, repo, number }),
+    since,
+    now,
+  );
+}
+
+const attentionHeading = '**Needs developer attention**';
+const workflowBot = 'github-actions[bot]';
+const attentionMarker = /<!-- dependabot-attention: (\S+) -->/;
+
+// The reason travels in a hidden comment, so matching does not depend on the
+// visible prose. URI encoding keeps "-->" in a reason from closing it early.
+export function attentionComment({ mention, why, details }) {
+  const marker = `<!-- dependabot-attention: ${encodeURIComponent(why)} -->`;
+  return `${marker}\n@${mention} ${attentionHeading}\n\n${why}\n\n${details}`;
+}
+
+// Comments posted before the marker existed carry the reason on the line after
+// the heading.
+function attentionReason(body = '') {
+  const marked = attentionMarker.exec(body);
+  if (marked) {
+    try {
+      return decodeURIComponent(marked[1]);
+    } catch {
+      return null;
+    }
+  }
+  const [, after] = body.split(`${attentionHeading}\n\n`);
+  return after?.split('\n')[0] ?? null;
+}
+
+// Every Dependabot rebase runs the pipeline again on a new head. The comment is
+// worth posting only when its reason differs from the latest one the workflow
+// already posted; comments from anyone else do not count.
+export async function isNewAttentionReason({ github, repo, number, why }) {
   const comments = await github.paginate(github.rest.issues.listComments, {
     ...repo,
     issue_number: number,
     per_page: 100,
   });
-  const after = Math.max(Date.parse(since) || 0, now - rebaseRequestLifetime);
-  // Dependabot ignores the command from anyone without push access, so on a
-  // public repository an outsider's copy of it must not hold the queue.
-  return comments.some(
-    (comment) =>
-      ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(
-        comment.author_association,
-      ) &&
-      comment.body?.trim() === rebaseCommand &&
-      Date.parse(comment.created_at) > after,
-  );
+  const latest = comments
+    .filter(
+      (comment) =>
+        comment.user?.login === workflowBot &&
+        comment.body?.includes(attentionHeading),
+    )
+    .at(-1);
+  return !latest || attentionReason(latest.body) !== why;
 }
 
 // Picks the oldest eligible Dependabot PR that is behind main, or null while
@@ -167,6 +228,7 @@ export async function nextRebaseCandidate({
   repository,
   allowedActionRefs,
   now = Date.now(),
+  warn = () => {},
 }) {
   const pulls = await github.paginate(github.rest.pulls.list, {
     ...repo,
@@ -219,8 +281,15 @@ export async function nextRebaseCandidate({
       continue;
     }
     const since = result.committedAt;
-    if (await hasPendingRebaseRequest({ github, repo, number, since, now }))
-      return null;
+    const times = await rebaseRequestTimes({ github, repo, number });
+    if (isPending(times, since, now)) return null;
+    const ignored = times.filter((time) => time > (Date.parse(since) || 0));
+    if (ignored.length >= maxRebaseRequests) {
+      warn(
+        `PR #${number} ignored ${ignored.length} rebase requests since its last commit; rebase it by hand.`,
+      );
+      continue;
+    }
     candidate ??= { number, sha, since };
   }
   return candidate;
