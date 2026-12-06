@@ -159,6 +159,30 @@ Major, grouped, prerelease, unsigned and unrecognized bumps stay open for manual
 review. GitHub receives the checked head SHA with the squash merge request and
 enforces the current merge rules, including the up-to-date requirement.
 
+A Dependabot PR that passes Checks and Preview E2E gets no "Ready for developer
+review" comment while automatic merges are enabled. It is either merged, or the
+`report-dependabot` job posts one comment that says why it stays open: the
+classifier's reason, or GitHub's own refusal of the merge (for example a branch
+that is behind `main`). A refused merge does not fail the run; unexpected merge
+errors still do.
+
+Every merge puts the other Dependabot branches behind `main`, and Dependabot only
+rebases on its own when there is a conflict. With `DEPENDABOT_REBASE_ENABLED=true`,
+each merge or refused merge starts the rebase queue: `next-dependabot` reruns the
+same eligibility gate on every open Dependabot PR and picks the oldest eligible
+one that is behind `main`; `rebase-dependabot` comments `@dependabot rebase` on
+it. The fresh head runs Checks and Preview again and merges, which starts the next
+one. The queue requests one rebase at a time: it waits while an eligible PR is up
+to date with checks pending or passed, or while a request from the last hour has
+not yet produced a new head. A PR is only ever asked to rebase while it is behind
+`main`, so a merge that keeps being refused for another reason cannot loop; it
+gets the `report-dependabot` comment instead.
+
+Dependabot ignores commands from Apps and `github-actions[bot]`, so the comment is
+posted with the developer's fine-grained personal access token. That token can only
+write to pull requests of this repository. It cannot push or merge, and only the
+final step of `rebase-dependabot` receives it.
+
 Preview runs trusted workflows from `main`, so it may pass without exercising a
 replacement action pin. The live Actions policy allows GitHub-owned actions and
 allowlists third-party actions by exact SHA. For a third-party update, the
@@ -187,6 +211,16 @@ After developer review and merge of the workflow:
    runs and cancel any in-flight run if an immediate stop is needed. If `main`
    advances first, GitHub can reject the merge. The PR needs a rebase and fresh
    checks on its new SHA.
+
+4. Optional rebase queue: create a fine-grained personal access token limited to
+   this repository with Pull requests read/write (Metadata read is implied) and no
+   other permission. Store it as the `DEPENDABOT_REBASE_TOKEN` secret of the
+   `dependabot-automerge` Environment, then set the repository variable
+   `DEPENDABOT_REBASE_ENABLED=true`. Rotate the token before it expires; an
+   expired token fails `rebase-dependabot` visibly and merges nothing wrongly.
+   Remove the variable to stop the queue. The queue only starts from an eligible
+   PR's own merge attempt, so comment `@dependabot rebase` once by hand on an
+   eligible PR that was already waiting before activation.
 
 This job uses GitHub's SHA-conditional merge API after verification. The repository
 auto-merge setting can stay disabled. For an existing PR, a fresh Checks run can

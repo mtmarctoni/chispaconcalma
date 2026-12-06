@@ -32,34 +32,11 @@ export function eligibleBumpSubject(
     return null;
   }
 
-  // Use the signed commit subject, since a PR title or body can be edited.
-  const subject = commit.commit.message.split('\n', 1)[0];
-  const bump = new RegExp(
-    `^chore\\(deps(?:-dev)?\\): (?:\\[[Ss]ecurity\\] )?[Bb]ump (@?[a-zA-Z0-9._/-]+) from (v?)${release} to (v?)${release}$`,
-  );
-  const match = subject.match(bump);
-  if (!match) return null;
-
-  const [
-    ,
-    name,
-    oldPrefix,
-    oldMajor,
-    oldMinor,
-    oldPatch,
-    newPrefix,
-    newMajor,
-    newMinor,
-    newPatch,
-  ] = match;
-  const minorOrPatch =
-    oldMajor === newMajor &&
-    (BigInt(newMinor) > BigInt(oldMinor) ||
-      (newMinor === oldMinor && BigInt(newPatch) > BigInt(oldPatch)));
-  if (!minorOrPatch) return null;
-
-  const from = `${oldMajor}.${oldMinor}.${oldPatch}`;
-  const to = `${newMajor}.${newMinor}.${newPatch}`;
+  const bump = signedBump(commit);
+  if (!bump?.minorOrPatch) return null;
+  const { subject, name, oldPrefix, newPrefix } = bump;
+  const from = bump.from.join('.');
+  const to = bump.to.join('.');
   const files = new Map();
   for (const file of commit.files) {
     if (file.status !== 'modified' || !file.patch || files.has(file.filename))
@@ -93,6 +70,181 @@ export function eligibleBumpSubject(
   return isWorkflowBump(files, name, from, to, allowedActionRefs)
     ? subject
     : null;
+}
+
+// Reads the PR head from GitHub and applies the full eligibility gate.
+// Returns { subject, workflowUpdate, committedAt } or { reason }.
+export async function classifyDependabotPull({
+  github,
+  repo,
+  repository,
+  number,
+  sha,
+  allowedActionRefs,
+}) {
+  const { data: pull } = await github.rest.pulls.get({
+    ...repo,
+    pull_number: number,
+  });
+  if (!isCurrentDependabotPull(pull, repository, sha)) {
+    return {
+      reason:
+        'this is not an open, single-commit Dependabot PR to main at the checked commit',
+    };
+  }
+  const { data: commit } = await github.rest.repos.getCommit({
+    ...repo,
+    ref: sha,
+  });
+  if (commit.files?.length !== pull.changed_files)
+    return { reason: 'GitHub returned an incomplete file list for the commit' };
+  let locks;
+  if (
+    commit.parents?.length === 1 &&
+    commit.files.some((file) => file.filename === 'pnpm-lock.yaml')
+  ) {
+    const { parse } = await import('yaml');
+    locks = await Promise.all(
+      [commit.parents[0].sha, sha].map(async (ref) => {
+        const { data } = await github.rest.repos.getContent({
+          ...repo,
+          path: 'pnpm-lock.yaml',
+          ref,
+        });
+        if (data.type !== 'file' || data.encoding !== 'base64') return null;
+        return parse(Buffer.from(data.content, 'base64').toString('utf8'));
+      }),
+    );
+  }
+  const subject = eligibleBumpSubject(commit, sha, allowedActionRefs, locks);
+  if (!subject) return { reason: bumpRejectionReason(commit, sha) };
+  return {
+    subject,
+    workflowUpdate: commit.files[0].filename.startsWith('.github/workflows/'),
+    committedAt: commit.commit.committer?.date,
+  };
+}
+
+export const rebaseCommand = '@dependabot rebase';
+const rebaseRequestLifetime = 60 * 60 * 1000;
+
+// A request counts as pending while Dependabot has not pushed a new head since,
+// and for at most an hour, so a lost request cannot block the queue forever.
+export async function hasPendingRebaseRequest({
+  github,
+  repo,
+  number,
+  since,
+  now = Date.now(),
+}) {
+  const comments = await github.paginate(github.rest.issues.listComments, {
+    ...repo,
+    issue_number: number,
+    per_page: 100,
+  });
+  const after = Math.max(Date.parse(since) || 0, now - rebaseRequestLifetime);
+  return comments.some(
+    (comment) =>
+      comment.body?.trim() === rebaseCommand &&
+      Date.parse(comment.created_at) > after,
+  );
+}
+
+// Picks the oldest eligible Dependabot PR that is behind main, or null while
+// another eligible PR is already on its way to a merge. One PR at a time keeps
+// each rebase valid: every merge puts all other branches behind again.
+export async function nextRebaseCandidate({
+  github,
+  repo,
+  repository,
+  allowedActionRefs,
+  now,
+}) {
+  const pulls = await github.paginate(github.rest.pulls.list, {
+    ...repo,
+    state: 'open',
+    base: 'main',
+    sort: 'created',
+    direction: 'asc',
+    per_page: 100,
+  });
+  let candidate = null;
+  for (const listed of pulls) {
+    if (listed.user?.login !== dependabot) continue;
+    const { number } = listed;
+    const { sha } = listed.head;
+    const result = await classifyDependabotPull({
+      github,
+      repo,
+      repository,
+      number,
+      sha,
+      allowedActionRefs,
+    });
+    if (!result.subject) continue;
+    const { data: comparison } =
+      await github.rest.repos.compareCommitsWithBasehead({
+        ...repo,
+        basehead: `main...${sha}`,
+      });
+    if (comparison.behind_by === 0) {
+      // Up to date: its own checks will merge it, unless they already failed.
+      const { data: status } = await github.rest.repos.getCombinedStatusForRef({
+        ...repo,
+        ref: sha,
+      });
+      if (status.state !== 'failure') return null;
+      continue;
+    }
+    const since = result.committedAt;
+    if (await hasPendingRebaseRequest({ github, repo, number, since, now }))
+      return null;
+    candidate ??= { number, sha, since };
+  }
+  return candidate;
+}
+
+// Use the signed commit subject, since a PR title or body can be edited.
+function signedBump(commit) {
+  const subject = commit.commit.message.split('\n', 1)[0];
+  const match = subject.match(
+    new RegExp(
+      `^chore\\(deps(?:-dev)?\\): (?:\\[[Ss]ecurity\\] )?[Bb]ump (@?[a-zA-Z0-9._/-]+) from (v?)${release} to (v?)${release}$`,
+    ),
+  );
+  if (!match) return null;
+  const [, name, oldPrefix, oldMajor, oldMinor, oldPatch, newPrefix] = match;
+  const [newMajor, newMinor, newPatch] = match.slice(7);
+  return {
+    subject,
+    name,
+    oldPrefix,
+    newPrefix,
+    from: [oldMajor, oldMinor, oldPatch],
+    to: [newMajor, newMinor, newPatch],
+    minorOrPatch:
+      oldMajor === newMajor &&
+      (BigInt(newMinor) > BigInt(oldMinor) ||
+        (newMinor === oldMinor && BigInt(newPatch) > BigInt(oldPatch))),
+  };
+}
+
+// Explains a refusal to the developer. It never grants eligibility: call it
+// only after eligibleBumpSubject has returned null.
+export function bumpRejectionReason(commit, sha) {
+  if (commit.sha !== sha) return 'the checked commit is no longer the PR head';
+  if (commit.author?.login !== dependabot)
+    return 'the head commit was not authored by Dependabot';
+  if (commit.commit?.verification?.verified !== true)
+    return 'the head commit has no verified signature, so the branch was probably edited or rebased by someone else';
+  const bump = signedBump(commit);
+  if (!bump)
+    return 'the commit subject is not a single "bump NAME from X.Y.Z to X.Y.Z"; grouped, prerelease and SHA-only updates stay manual';
+  if (!bump.minorOrPatch)
+    return `${bump.from.join('.')} to ${bump.to.join('.')} is a major or non-forward change`;
+  if (commit.files?.some((file) => file.filename === 'pnpm-lock.yaml'))
+    return `the manifest or pnpm-lock.yaml changes more than ${bump.name} and its own dependency tree`;
+  return `the diff changes more than the ${bump.name} version pin, or uses an action ref that is not approved`;
 }
 
 function isPnpmBump(files, name, from, to, locks) {
