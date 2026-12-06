@@ -162,9 +162,9 @@ jobs:
           E2E_RESULT: ${{ needs.e2e.result }}
           UPLOAD_RESULT: ${{ needs.upload.result }}
           CHECKS_RESULT: ${{ github.event.workflow_run.conclusion }}
-          AUTOMERGE_ENABLED: ${{ vars.DEPENDABOT_AUTOMERGE_ENABLED }}
         with:
           script: |
+            const { wantsPreviewComment } = require('./scripts/deployment/review-notice.mjs');
             const passed = process.env.E2E_RESULT === 'success' && process.env.UPLOAD_RESULT === 'success';
             const result = passed ? 'Ready for developer review' : `Not ready: Checks ${process.env.CHECKS_RESULT}, upload ${process.env.UPLOAD_RESULT}, E2E ${process.env.E2E_RESULT}`;
             const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
@@ -174,10 +174,11 @@ jobs:
               ...context.repo, sha: process.env.DEPLOY_SHA, state: passed ? 'success' : 'failure',
               context: 'preview/e2e', description: passed ? result : 'Preview verification failed', target_url: runUrl,
             });
-            // A passing Dependabot PR is merged or explained by report-dependabot instead.
-            const automerge = process.env.AUTOMERGE_ENABLED === 'true' && (context.payload.workflow_run.head_branch ?? '').startsWith('dependabot/');
-            if (!passed || !automerge) {
-              await github.rest.issues.createComment({ ...context.repo, issue_number: Number(process.env.PR_NUMBER), body });
+            // Mention the developer only for PRs they must review or rescue; see review-notice.mjs.
+            const issue_number = Number(process.env.PR_NUMBER);
+            const { data: pull } = await github.rest.pulls.get({ ...context.repo, pull_number: issue_number });
+            if (wantsPreviewComment({ author: pull.user, owner: context.repo.owner, passed })) {
+              await github.rest.issues.createComment({ ...context.repo, issue_number, body });
             }
             await core.summary.addHeading(result).addRaw(body).write();
 
