@@ -18,6 +18,7 @@
     "preview": "astro preview --host 127.0.0.1",
     "test": "node --test tests/unit/*.test.mjs",
     "test:e2e": "playwright test",
+    "lint:workflows": "bash scripts/tooling/actionlint.sh",
     "validate": "pnpm format:check && pnpm check && pnpm test && pnpm build && pnpm test:e2e",
     "staging:metadata": "node scripts/staging/metadata.mjs",
     "staging:validate": "node scripts/staging/validate-assets.mjs dist",
