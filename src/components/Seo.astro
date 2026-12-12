@@ -1,0 +1,24 @@
+---
+import {
+  homeMetadata,
+  homeStructuredData,
+  serializeJsonLd,
+} from '../lib/seo.mjs';
+---
+
+<title>{homeMetadata.title}</title>
+<meta name="description" content={homeMetadata.description} />
+<meta name="robots" content="noindex, nofollow" />
+<link rel="canonical" href={homeMetadata.canonical} />
+<meta property="og:title" content={homeMetadata.title} />
+<meta property="og:description" content={homeMetadata.description} />
+<meta property="og:type" content="website" />
+<meta property="og:site_name" content={homeMetadata.siteName} />
+<meta property="og:url" content={homeMetadata.canonical} />
+<meta name="twitter:card" content="summary" />
+<meta name="twitter:title" content={homeMetadata.title} />
+<meta name="twitter:description" content={homeMetadata.description} />
+<script
+  type="application/ld+json"
+  set:html={serializeJsonLd(homeStructuredData)}
+/>

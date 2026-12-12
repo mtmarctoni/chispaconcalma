@@ -369,6 +369,25 @@ Ubuntu/WSL, install Chromium's system libraries with
 `pnpm exec playwright install --with-deps chromium` before validation; a browser
 download alone does not install those libraries.
 
+### Prelaunch SEO metadata
+
+`src/lib/seo.mjs` holds the intended canonical origin `https://chispaconcalma.com/`,
+the homepage title and description, and a small Schema.org graph.
+`src/components/Seo.astro` renders them into the initial HTML with Open Graph and
+a text-only Twitter summary card. It also renders the unconditional
+`noindex, nofollow`; the deployment headers are unchanged.
+
+Canonical, Open Graph and structured-data URLs are fixed values and never use the
+request host, query or fragment. They name the intended production identity; they
+do not prove the domain is owned, the site is live, or that indexing is allowed.
+A canonical tag is not a substitute for `noindex` on review URLs.
+
+The graph describes only the website, the homepage and the person named on the
+page, Yolanda Muñoz. It claims no organization, address, credentials, reviews or
+ratings. No social image is advertised until an image and its rights are approved,
+and no sitemap is generated. Sitemap, image rights, production-host enforcement,
+redirects and edge 404 behavior remain separate prelaunch work.
+
 Record the exact SHA, release tag where applicable, source Checks run, deployment
 run, version/origin URL and deployed test result. Local builds/dry-runs, CI success,
 upload/deploy success and deployed E2E success are different claims.
