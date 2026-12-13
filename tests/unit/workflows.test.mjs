@@ -192,7 +192,7 @@ test('third-party actions use one commit pin per action, named by its exact vers
     ),
     {
       'googleapis/release-please-action': [
-        '45996ed1f6d02564a971a2fa1b5860e934307cf7 v5.0.0',
+        '668c1de704f17c706ec89857d41bc761a4835d9a v5.0.2',
       ],
       'pnpm/action-setup': ['73e46992e05b19abd31f2f3c20e0e7370d762115 v6.1.1'],
     },
