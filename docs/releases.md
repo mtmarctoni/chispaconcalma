@@ -159,33 +159,23 @@ Major, grouped, prerelease, unsigned and unrecognized bumps stay open for manual
 review. GitHub receives the checked head SHA with the squash merge request and
 enforces the current merge rules, including the up-to-date requirement.
 
-#### Prerelease deployment tooling
+#### Cloudflare deployment tooling
 
-`cf` and `@cloudflare/build-output-utils` are pinned to exact `1.0.0`
-release candidates. `cf` uploads previews and deploys staging and production;
-`build-output-utils` writes the Build Output those deploys use. No PR gate runs
-the PR's copy of either: Checks never invokes them, and Preview installs and runs
-the tooling from `main` by design. A broken candidate would first fail in the
-staging deploy after merge, or in production.
+`cf` uploads previews and deploys staging and production.
+`@cloudflare/build-output-utils` writes the Build Output those deploys use.
+Both packages currently use stable `1.0.0`, and the lockfile resolves one
+copy of `@cloudflare/build-output-utils` for the project and `cf`.
 
-Release candidates also break things between themselves. For example, `cf`
-rc.6 rejects a `CLOUDFLARE_ACCOUNT_ID` that differs from the Build Output's
-account, and `build-output-utils` rc.6 stopped applying `.assetsignore` in
-`writeAssets` unless a filter is passed. `cf` also pins its own exact
-`build-output-utils`, so bumping one alone installs two copies.
+Review changes to these packages together. Checks do not invoke the deployment
+tools, and Preview installs and runs the tooling from `main`. Read the release
+notes, check the dependency range with `pnpm view cf@<version> dependencies`,
+and confirm both callers resolve a compatible version in the lockfile. Run
+`pnpm validate` and `pnpm staging:dry-run` before review. Verify the staging
+deploy after merge.
 
-So `.github/dependabot.yml` ignores versions below `1.0.0` for both packages,
-and the automatic merge gate keeps rejecting any prerelease subject. Dependabot
-opens a PR again when stable `1.0.0` is published; that update is still manual.
-`tests/unit/dependabot-config.test.mjs` requires one such rule for every exact
-prerelease pin in `package.json`, and no rule for anything else.
-
-To upgrade before `1.0.0`, the developer bumps both packages in one branch, with
-`build-output-utils` set to the exact version the new `cf` depends on
-(`pnpm view cf@<version> dependencies`). Read the release notes in between,
-run `pnpm install`, `pnpm validate` and `pnpm staging:dry-run`, and confirm the
-staging deploy after merge. When stable `1.0.0` is adopted, remove both ignore
-rules in the same change.
+If either package needs an exact prerelease pin in the future, add a Dependabot
+ignore rule for versions below its stable release. Remove the rule when adopting
+the stable release. `tests/unit/dependabot-config.test.mjs` enforces this.
 
 A Dependabot PR that passes Checks and Preview E2E gets no "Ready for developer
 review" comment while automatic merges are enabled. It is either merged, or the
