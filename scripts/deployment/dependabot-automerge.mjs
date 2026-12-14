@@ -16,6 +16,8 @@ export function isCurrentDependabotPull(pull, repository, sha) {
   );
 }
 
+const deploymentTools = new Set(['cf', '@cloudflare/build-output-utils']);
+
 export function eligibleBumpSubject(
   commit,
   sha,
@@ -63,7 +65,10 @@ export function eligibleBumpSubject(
       : null;
   }
   if (files.has('pnpm-lock.yaml')) {
-    return !oldPrefix && !newPrefix && isPnpmBump(files, name, from, to, locks)
+    return !deploymentTools.has(name) &&
+      !oldPrefix &&
+      !newPrefix &&
+      isPnpmBump(files, name, from, to, locks)
       ? subject
       : null;
   }
@@ -335,8 +340,11 @@ export function bumpRejectionReason(commit, sha) {
     return `${bump.from.join('.')} to ${bump.to.join('.')} is a major or non-forward change`;
   // Quoted as code: a scoped name such as @types/node must not become a mention.
   const name = `\`${bump.name}\``;
-  if (commit.files?.some((file) => file.filename === 'pnpm-lock.yaml'))
+  if (commit.files?.some((file) => file.filename === 'pnpm-lock.yaml')) {
+    if (deploymentTools.has(bump.name))
+      return `updating ${name} requires a staging dry run and developer review`;
     return `the manifest or pnpm-lock.yaml changes more than ${name} and its own dependency tree`;
+  }
   return `the diff changes more than the ${name} version pin, or uses an action ref that is not approved`;
 }
 
