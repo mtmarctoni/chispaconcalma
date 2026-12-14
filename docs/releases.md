@@ -166,6 +166,7 @@ enforces the current merge rules, including the up-to-date requirement.
 Both packages currently use stable `1.0.0`, and the lockfile resolves one
 copy of `@cloudflare/build-output-utils` for the project and `cf`.
 
+Dependabot leaves updates to these packages open for developer review.
 Review changes to these packages together. Checks do not invoke the deployment
 tools, and Preview installs and runs the tooling from `main`. Read the release
 notes, check the dependency range with `pnpm view cf@<version> dependencies`,

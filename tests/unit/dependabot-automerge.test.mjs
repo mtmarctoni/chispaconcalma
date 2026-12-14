@@ -217,6 +217,27 @@ test('accepts a scoped pnpm minor bump with a manifest and lockfile update', () 
   }
 });
 
+for (const name of ['cf', '@cloudflare/build-output-utils']) {
+  test(`keeps ${name} patches open for manual review`, () => {
+    const subject = `chore(deps-dev): bump ${name} from 1.0.0 to 1.0.1`;
+    const manifest = modifiedFile(
+      'package.json',
+      `-    "${name}": "1.0.0",\n+    "${name}": "1.0.1",`,
+    );
+    const lock = modifiedFile(
+      'pnpm-lock.yaml',
+      `-  '${name}@1.0.0':\n+  '${name}@1.0.1':`,
+    );
+    const bump = { ...signedBump('', '', subject), files: [manifest, lock] };
+    const locks = [
+      pnpmLock(name, '1.0.0', '1.0.0'),
+      pnpmLock(name, '1.0.1', '1.0.1'),
+    ];
+    assert.equal(eligibleBumpSubject(bump, sha, '', locks), null);
+    assert.match(bumpRejectionReason(bump, sha), /requires a staging dry run/);
+  });
+}
+
 test('accepts a pnpm lockfile-only patch while keeping major bumps manual', () => {
   const subject = 'chore(deps): bump astro from 7.4.13 to 7.4.14';
   const lock = modifiedFile(
