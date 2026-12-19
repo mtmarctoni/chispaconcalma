@@ -1,6 +1,9 @@
 const dependabot = 'dependabot[bot]';
 const versionPart = '(0|[1-9][0-9]*)';
 const release = `${versionPart}\\.${versionPart}\\.${versionPart}`;
+// Python packages such as idna publish two-part versions (3.21). Only the
+// requirements.txt pin accepts them; npm and action versions always have three.
+const pipRelease = `${versionPart}\\.${versionPart}(?:\\.${versionPart})?`;
 
 export function isCurrentDependabotPull(pull, repository, sha) {
   return (
@@ -39,6 +42,7 @@ export function eligibleBumpSubject(
   const { subject, name, oldPrefix, newPrefix } = bump;
   const from = bump.from.join('.');
   const to = bump.to.join('.');
+  const pipOnly = bump.from.length < 3 || bump.to.length < 3;
   const files = new Map();
   for (const file of commit.files) {
     if (file.status !== 'modified' || !file.patch || files.has(file.filename))
@@ -64,6 +68,7 @@ export function eligibleBumpSubject(
       ? subject
       : null;
   }
+  if (pipOnly) return null;
   if (files.has('pnpm-lock.yaml')) {
     return !deploymentTools.has(name) &&
       !oldPrefix &&
@@ -305,23 +310,25 @@ function signedBump(commit) {
   const subject = commit.commit.message.split('\n', 1)[0];
   const match = subject.match(
     new RegExp(
-      `^chore\\(deps(?:-dev)?\\): (?:\\[[Ss]ecurity\\] )?[Bb]ump (@?[a-zA-Z0-9._/-]+) from (v?)${release} to (v?)${release}$`,
+      `^chore\\(deps(?:-dev)?\\): (?:\\[[Ss]ecurity\\] )?[Bb]ump (@?[a-zA-Z0-9._/-]+) from (v?)${pipRelease} to (v?)${pipRelease}$`,
     ),
   );
   if (!match) return null;
   const [, name, oldPrefix, oldMajor, oldMinor, oldPatch, newPrefix] = match;
   const [newMajor, newMinor, newPatch] = match.slice(7);
+  // A missing patch counts as 0 when comparing, so 3.21 to 3.21.0 is no update.
+  const patch = (part) => BigInt(part ?? 0);
   return {
     subject,
     name,
     oldPrefix,
     newPrefix,
-    from: [oldMajor, oldMinor, oldPatch],
-    to: [newMajor, newMinor, newPatch],
+    from: [oldMajor, oldMinor, oldPatch].filter((part) => part !== undefined),
+    to: [newMajor, newMinor, newPatch].filter((part) => part !== undefined),
     minorOrPatch:
       oldMajor === newMajor &&
       (BigInt(newMinor) > BigInt(oldMinor) ||
-        (newMinor === oldMinor && BigInt(newPatch) > BigInt(oldPatch))),
+        (newMinor === oldMinor && patch(newPatch) > patch(oldPatch))),
   };
 }
 
@@ -338,6 +345,11 @@ export function bumpRejectionReason(commit, sha) {
     return 'the commit subject is not a single "bump NAME from X.Y.Z to X.Y.Z"; grouped, prerelease and SHA-only updates stay manual';
   if (!bump.minorOrPatch)
     return `${bump.from.join('.')} to ${bump.to.join('.')} is a major or non-forward change`;
+  if (
+    (bump.from.length < 3 || bump.to.length < 3) &&
+    commit.files?.some((file) => file.filename !== 'requirements.txt')
+  )
+    return 'a two-part version is accepted only in requirements.txt; npm and action updates need X.Y.Z';
   // Quoted as code: a scoped name such as @types/node must not become a mention.
   const name = `\`${bump.name}\``;
   if (commit.files?.some((file) => file.filename === 'pnpm-lock.yaml')) {
