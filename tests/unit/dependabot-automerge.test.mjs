@@ -101,6 +101,63 @@ test('only verified forward minor and patch bumps qualify', () => {
   );
 });
 
+test('a pip pin with a two-part version qualifies like X.Y.0', () => {
+  for (const [from, to, allowed] of [
+    ['3.21', '3.22', true],
+    ['3.21', '3.21.1', true],
+    ['3.21.1', '3.22', true],
+    ['3.9', '3.10', true],
+    ['3.22', '3.21', false],
+    ['3.21', '3.21.0', false],
+    ['3.21', '4.0', false],
+  ]) {
+    const bump = signedBump(
+      from,
+      to,
+      `chore(deps): bump idna from ${from} to ${to}`,
+    );
+    bump.files[0].patch = `@@ -1 +1 @@\n-idna==${from}\n+idna==${to}`;
+    assert.equal(
+      eligibleBumpSubject(bump, sha),
+      allowed ? bump.commit.message : null,
+      `${from} to ${to}`,
+    );
+  }
+  // The pin must keep the exact version text of the signed subject.
+  const padded = signedBump(
+    '3.21',
+    '3.22',
+    'chore(deps): bump idna from 3.21 to 3.22',
+  );
+  padded.files[0].patch = '@@ -1 +1 @@\n-idna==3.21.0\n+idna==3.22.0';
+  assert.equal(eligibleBumpSubject(padded, sha), null);
+});
+
+test('two-part versions stay manual outside requirements.txt', () => {
+  const subject = 'chore(deps): bump astro from 7.4 to 7.5';
+  const lockOnly = {
+    ...signedBump('7.4', '7.5', subject),
+    files: [modifiedFile('pnpm-lock.yaml', '-x', '+y')],
+  };
+  assert.equal(eligibleBumpSubject(lockOnly, sha), null);
+  assert.match(bumpRejectionReason(lockOnly, sha), /X\.Y\.Z/);
+  const action = {
+    ...signedBump(
+      '7.4',
+      '7.5',
+      'chore(deps): bump actions/cache from 4.2 to 4.3',
+    ),
+    files: [
+      modifiedFile(
+        '.github/workflows/checks.yml',
+        `-      - uses: actions/cache@${'a'.repeat(40)} # v4.2`,
+        `+      - uses: actions/cache@${'b'.repeat(40)} # v4.3`,
+      ),
+    ],
+  };
+  assert.equal(eligibleBumpSubject(action, sha), null);
+});
+
 test('a signed security update qualifies only within the same major', () => {
   for (const [to, qualifies] of [
     ['2.8.0', true],

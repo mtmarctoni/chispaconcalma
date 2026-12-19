@@ -146,7 +146,8 @@ It reads the signed commit's standard `chore(deps): bump … from X.Y.Z to X.Y.Z
 subject, including `chore(deps-dev)` and security bumps. The diff must match one
 of the following:
 
-- Python: only the named pin in root `requirements.txt` changes.
+- Python: only the named pin in root `requirements.txt` changes. A two-part
+  version such as `3.21` counts as `3.21.0`; only Python pins accept it.
 - pnpm: the old and new root `pnpm-lock.yaml` must confirm the named transition.
   Other direct versions, lock settings and existing package metadata stay unchanged.
   Only packages in the affected dependency tree may be added or removed, and new
